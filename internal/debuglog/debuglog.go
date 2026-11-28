@@ -10,9 +10,12 @@ import (
 	"time"
 )
 
+const maxMemoryLines = 256
+
 type Logger struct {
-	mu   sync.Mutex
-	file *os.File
+	mu    sync.Mutex
+	file  *os.File
+	lines []string
 }
 
 func New(path string) (*Logger, error) {
@@ -30,13 +33,31 @@ func New(path string) (*Logger, error) {
 }
 
 func (l *Logger) Printf(format string, args ...any) {
-	if l == nil || l.file == nil {
+	if l == nil {
 		return
 	}
 	line := fmt.Sprintf("%s %s\n", time.Now().Format(time.RFC3339Nano), fmt.Sprintf(format, args...))
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, _ = l.file.WriteString(line)
+	l.lines = append(l.lines, line)
+	if len(l.lines) > maxMemoryLines {
+		l.lines = append([]string(nil), l.lines[len(l.lines)-maxMemoryLines:]...)
+	}
+	if l.file != nil {
+		_, _ = l.file.WriteString(line)
+	}
+}
+
+func (l *Logger) Lines(limit int) []string {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if limit <= 0 || limit > len(l.lines) {
+		limit = len(l.lines)
+	}
+	return append([]string(nil), l.lines[len(l.lines)-limit:]...)
 }
 
 func (l *Logger) Close() error {

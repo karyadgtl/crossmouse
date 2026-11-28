@@ -25,6 +25,7 @@ type App struct {
 	session    *session.Manager
 	controller *controller.Controller
 	clipboard  *clipboard.Manager
+	finder     discovery.Discovery
 	log        *debuglog.Logger
 	closeOnce  sync.Once
 }
@@ -59,7 +60,7 @@ func New(cfg *config.Config, cfgPath string, p platform.Platform, d discovery.Di
 	if err != nil {
 		return nil, err
 	}
-	return &App{cfg: cfg, cfgPath: cfgPath, platform: p, session: m, controller: c, clipboard: clip}, nil
+	return &App{cfg: cfg, cfgPath: cfgPath, platform: p, session: m, controller: c, clipboard: clip, finder: d}, nil
 }
 
 func (a *App) SetLogger(l *debuglog.Logger) {
@@ -73,6 +74,15 @@ func (a *App) Session() *session.Manager          { return a.session }
 func (a *App) Controller() *controller.Controller { return a.controller }
 func (a *App) Clipboard() *clipboard.Manager      { return a.clipboard }
 func (a *App) Platform() platform.Platform        { return a.platform }
+func (a *App) Config() *config.Config             { return a.cfg }
+func (a *App) ConfigPath() string                 { return a.cfgPath }
+
+func (a *App) DiscoveredPeers() []discovery.Peer {
+	if snapshot, ok := a.finder.(interface{ Snapshot() []discovery.Peer }); ok {
+		return snapshot.Snapshot()
+	}
+	return nil
+}
 
 func (a *App) Run(ctx context.Context) error {
 	if a.log != nil {

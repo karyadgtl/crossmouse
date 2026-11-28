@@ -12,6 +12,7 @@ import (
 
 type x11Clipboard struct {
 	conn       *x11Conn
+	window     uint32
 	clipboard  uint32
 	utf8       uint32
 	stringAtom uint32
@@ -47,7 +48,12 @@ func newX11Clipboard(display string) (*x11Clipboard, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	c := &x11Clipboard{conn: conn, clipboard: clipboard, utf8: utf8, stringAtom: stringAtom, targets: targets}
+	window, err := conn.createInputWindow()
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	c := &x11Clipboard{conn: conn, window: window, clipboard: clipboard, utf8: utf8, stringAtom: stringAtom, targets: targets}
 	go c.eventLoop()
 	return c, nil
 }
@@ -62,7 +68,7 @@ func (c *x11Clipboard) eventLoop() {
 				continue
 			}
 			switch event[0] {
-			case 31:
+			case 31, 159:
 				c.handleSelectionNotify(event)
 			case 30:
 				c.handleSelectionRequest(event)
@@ -93,10 +99,10 @@ func (c *x11Clipboard) handleSelectionNotify(event []byte) {
 }
 
 func (c *x11Clipboard) handleSelectionRequest(event []byte) {
-	requestor := binary.LittleEndian.Uint32(event[8:12])
-	selection := binary.LittleEndian.Uint32(event[12:16])
-	target := binary.LittleEndian.Uint32(event[16:20])
-	property := binary.LittleEndian.Uint32(event[20:24])
+	requestor := binary.LittleEndian.Uint32(event[12:16])
+	selection := binary.LittleEndian.Uint32(event[16:20])
+	target := binary.LittleEndian.Uint32(event[20:24])
+	property := binary.LittleEndian.Uint32(event[24:28])
 	if selection != c.clipboard || property == 0 {
 		return
 	}
@@ -120,11 +126,13 @@ func (c *x11Clipboard) Read() (string, error) {
 	c.pending = pending
 	c.mu.Unlock()
 	body := make([]byte, 20)
-	binary.LittleEndian.PutUint32(body[0:4], c.conn.root)
+	binary.LittleEndian.PutUint32(body[0:4], c.window)
 	binary.LittleEndian.PutUint32(body[4:8], c.clipboard)
 	binary.LittleEndian.PutUint32(body[8:12], c.utf8)
 	binary.LittleEndian.PutUint32(body[12:16], c.clipboard)
-	c.conn.send(24, 0, body)
+	if err := c.conn.sendChecked(24, 0, body); err != nil {
+		return "", err
+	}
 	select {
 	case text := <-pending:
 		return text, nil
@@ -143,15 +151,14 @@ func (c *x11Clipboard) Write(text string) error {
 	c.text = text
 	c.mu.Unlock()
 	body := make([]byte, 12)
-	binary.LittleEndian.PutUint32(body[0:4], c.conn.root)
+	binary.LittleEndian.PutUint32(body[0:4], c.window)
 	binary.LittleEndian.PutUint32(body[4:8], c.clipboard)
-	c.conn.send(22, 0, body)
-	return nil
+	return c.conn.sendChecked(22, 0, body)
 }
 
 func (c *x11Clipboard) getProperty(property, target uint32) (string, error) {
 	body := make([]byte, 20)
-	binary.LittleEndian.PutUint32(body[0:4], c.conn.root)
+	binary.LittleEndian.PutUint32(body[0:4], c.window)
 	binary.LittleEndian.PutUint32(body[4:8], property)
 	binary.LittleEndian.PutUint32(body[8:12], target)
 	binary.LittleEndian.PutUint32(body[12:16], 0)
@@ -165,8 +172,8 @@ func (c *x11Clipboard) getProperty(property, target uint32) (string, error) {
 	if len(reply) < 32 {
 		return "", fmt.Errorf("short GetProperty reply")
 	}
-	format := reply[12]
-	length := int(binary.LittleEndian.Uint32(reply[20:24]))
+	format := reply[1]
+	length := int(binary.LittleEndian.Uint32(reply[16:20]))
 	if format != 8 || length < 0 || 32+length > len(reply) {
 		return "", nil
 	}
@@ -174,15 +181,14 @@ func (c *x11Clipboard) getProperty(property, target uint32) (string, error) {
 }
 
 func (c *x11Clipboard) changeProperty(window, property, target uint32, data []byte) {
-	body := make([]byte, 24)
-	body[0] = 0
-	body[1] = 8
-	binary.LittleEndian.PutUint32(body[4:8], window)
-	binary.LittleEndian.PutUint32(body[8:12], property)
-	binary.LittleEndian.PutUint32(body[12:16], target)
+	body := make([]byte, 20)
+	binary.LittleEndian.PutUint32(body[0:4], window)
+	binary.LittleEndian.PutUint32(body[4:8], property)
+	binary.LittleEndian.PutUint32(body[8:12], target)
+	body[12] = 8
 	binary.LittleEndian.PutUint32(body[16:20], uint32(len(data)))
 	body = append(body, data...)
-	c.conn.send(18, 0, body)
+	_ = c.conn.sendChecked(18, 0, body)
 }
 
 func (c *x11Clipboard) sendSelectionNotify(requestor, selection, target, property, timestamp uint32) {
@@ -193,12 +199,11 @@ func (c *x11Clipboard) sendSelectionNotify(requestor, selection, target, propert
 	binary.LittleEndian.PutUint32(event[12:16], selection)
 	binary.LittleEndian.PutUint32(event[16:20], target)
 	binary.LittleEndian.PutUint32(event[20:24], property)
-	body := make([]byte, 9)
+	body := make([]byte, 8)
 	binary.LittleEndian.PutUint32(body[0:4], requestor)
-	body[4] = 0
-	binary.LittleEndian.PutUint32(body[5:9], 0)
+	binary.LittleEndian.PutUint32(body[4:8], 0)
 	body = append(body, event...)
-	c.conn.send(25, 0, body)
+	_ = c.conn.sendChecked(25, 0, body)
 }
 
 func (c *x11Clipboard) Close() error {

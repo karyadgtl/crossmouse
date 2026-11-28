@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CrossMouse {{.Version}}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+<div class="brand"><h1>CrossMouse</h1><span class="version">{{.Version}}</span></div>
+<nav id="tabs" aria-label="Dashboard sections">
+<button type="button" data-tab="status" class="active">Status</button>
+<button type="button" data-tab="peers">Peers</button>
+<button type="button" data-tab="config">Config</button>
+<button type="button" data-tab="events">Events</button>
+</nav>
+</header>
+<main>
+<div id="error" class="error" hidden></div>
+<section id="status" class="view active">
+<div class="grid">
+<div class="card"><h2>Device</h2><dl><dt>Device ID</dt><dd id="device-id">—</dd><dt>Platform</dt><dd id="platform">—</dd><dt>Layout version</dt><dd id="layout-version">—</dd></dl></div>
+<div class="card"><h2>Control</h2><dl><dt>Active controller</dt><dd id="active-controller">—</dd><dt>Link state</dt><dd id="link-state">—</dd><dt>Handoff mode</dt><dd id="handoff-mode">—</dd><dt>Handoff target</dt><dd id="handoff-target">—</dd><dt>Path</dt><dd id="handoff-path">—</dd></dl></div>
+<div class="card"><h2>Connected peers</h2><p id="connected-peers" class="metric">0</p><div class="handoff"><label for="handoff-target-select">Hand off to</label><select id="handoff-target-select"><option value="">No connected peers</option></select><button type="button" id="handoff-button">Hand off</button><span id="handoff-message" class="hint"></span></div></div>
+<div class="card"><h2>Monitor layout</h2><ul id="monitors" class="monitors"><li>None configured</li></ul></div>
+</div>
+</section>
+<section id="peers" class="view">
+<div class="card"><h2>Discovered peers</h2><table><thead><tr><th>Device ID</th><th>Address</th><th>Connection</th><th>Layout version</th><th>Last seen</th></tr></thead><tbody id="peers-body"><tr><td colspan="5">No peers discovered</td></tr></tbody></table></div>
+</section>
+<section id="config" class="view">
+<div class="card wide"><h2>JSON configuration</h2><p class="hint">The shared secret is masked. Leave the masked value in place to keep it. Changes to identity, port, secret or layout require a restart.</p><textarea id="config-text" spellcheck="false" aria-label="Configuration JSON"></textarea><div class="actions"><button type="button" id="config-save">Validate and save</button><span id="config-message" class="hint"></span></div></div>
+</section>
+<section id="events" class="view">
+<div class="card wide"><h2>Recent events</h2><pre id="log-lines">No events yet</pre></div>
+</section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

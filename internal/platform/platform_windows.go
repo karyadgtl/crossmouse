@@ -29,7 +29,7 @@ const (
 	wmMButtonUp   = 0x0208
 	wmMouseMove   = 0x0200
 	wmMouseWheel  = 0x020A
-	wmQuit        = 0x0012
+	wmStopCapture = 0x8001
 
 	inputMouse    = 0
 	inputKeyboard = 1
@@ -249,7 +249,7 @@ func (p *windowsPlatform) StartCapture(ctx context.Context, out chan<- event.Inp
 		var msg winMSG
 		for {
 			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-			if ret == 0 || ret == ^uintptr(0) {
+			if ret == 0 || ret == ^uintptr(0) || msg.Message == wmStopCapture {
 				break
 			}
 			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
@@ -279,7 +279,7 @@ func (p *windowsPlatform) StopCapture() error {
 		p.out = nil
 		p.mu.Unlock()
 		if threadID != 0 {
-			_, _, _ = procPostThreadMessageW.Call(uintptr(threadID), wmQuit, 0, 0)
+			_, _, _ = procPostThreadMessageW.Call(uintptr(threadID), wmStopCapture, 0, 0)
 		}
 	})
 	return nil

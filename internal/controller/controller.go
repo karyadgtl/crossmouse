@@ -149,6 +149,50 @@ func (c *Controller) State() State {
 	}
 }
 
+func (c *Controller) RequestHandoff(ctx context.Context, deviceID string) error {
+	if deviceID == "" || deviceID == c.selfID {
+		return fmt.Errorf("invalid handoff target %q", deviceID)
+	}
+	c.mu.Lock()
+	if c.mode != "idle" {
+		c.mu.Unlock()
+		return fmt.Errorf("handoff already in progress")
+	}
+	layout := c.layout
+	monitorID := c.monitorID
+	if id := monitorIDAt(layout, c.position, monitorID); id != "" {
+		monitorID = id
+	}
+	m, ok := layout.Monitor(monitorID)
+	c.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown monitor %q", monitorID)
+	}
+	for _, edge := range topology.AllEdges {
+		n, ok := layout.Neighbor(monitorID, edge)
+		if !ok || n.DeviceID != deviceID {
+			continue
+		}
+		return c.takeHandoff(ctx, monitorID, edge, edgePoint(m, edge))
+	}
+	return fmt.Errorf("no configured edge from %s to %s", monitorID, deviceID)
+}
+
+func edgePoint(m topology.Monitor, edge topology.Edge) topology.Point {
+	centerX := float64(m.X) + float64(m.VisibleWidth())/2
+	centerY := float64(m.Y) + float64(m.VisibleHeight())/2
+	switch edge {
+	case topology.EdgeLeft:
+		return topology.Point{X: float64(m.X), Y: centerY}
+	case topology.EdgeRight:
+		return topology.Point{X: float64(m.X + m.VisibleWidth()), Y: centerY}
+	case topology.EdgeTop:
+		return topology.Point{X: centerX, Y: float64(m.Y)}
+	default:
+		return topology.Point{X: centerX, Y: float64(m.Y + m.VisibleHeight())}
+	}
+}
+
 // HandleLocal processes one captured input event.
 func (c *Controller) HandleLocal(ctx context.Context, e event.InputEvent) error {
 	c.mu.Lock()

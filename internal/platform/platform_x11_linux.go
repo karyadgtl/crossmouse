@@ -17,11 +17,13 @@ import (
 )
 
 type x11Platform struct {
-	display string
-	conn    *x11Conn
-	clip    *x11Clipboard
-	keys    map[uint8]string
-	close   sync.Once
+	display       string
+	conn          *x11Conn
+	clip          *x11Clipboard
+	keys          map[uint8]string
+	mu            sync.Mutex
+	captureCancel context.CancelFunc
+	close         sync.Once
 }
 
 func newX11Platform() (Platform, error) {
@@ -162,42 +164,77 @@ func (p *x11Platform) Ungrab() error { return nil }
 func (p *x11Platform) Clipboard() Clipboard { return p.clip }
 
 func (p *x11Platform) StartCapture(ctx context.Context, out chan<- event.InputEvent) error {
+	captureCtx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.captureCancel = cancel
+	p.mu.Unlock()
+
 	op, _, err := p.conn.queryExtension("RECORD")
 	if err != nil {
-		go p.pollPointer(ctx, out)
+		fmt.Fprintln(os.Stderr, "crossmouse: X11 RECORD is unavailable; falling back to pointer polling (keys and buttons are not captured)")
+		go p.pollPointer(captureCtx, out)
 		return nil
+	}
+	if err := p.conn.recordQueryVersion(captureCtx, op); err != nil {
+		cancel()
+		return fmt.Errorf("query RECORD version: %w", err)
 	}
 	dataConn, err := connectX11(p.display)
 	if err != nil {
-		go p.pollPointer(ctx, out)
-		return nil
+		cancel()
+		return fmt.Errorf("open X11 record data connection: %w", err)
 	}
 	contextID := p.conn.newID()
 	rangeBytes := make([]byte, 24)
 	rangeBytes[18] = 2
 	rangeBytes[19] = 6
-	body := make([]byte, 20)
+	body := make([]byte, 16)
 	binary.LittleEndian.PutUint32(body[0:4], contextID)
 	binary.LittleEndian.PutUint32(body[8:12], 1)
 	binary.LittleEndian.PutUint32(body[12:16], 1)
 	body = append(body, 3, 0, 0, 0)
 	body = append(body, rangeBytes...)
-	p.conn.send(op, 1, body)
+	if err := p.conn.sendChecked(op, 1, body); err != nil {
+		_ = dataConn.Close()
+		cancel()
+		return fmt.Errorf("create RECORD context: %w", err)
+	}
 
 	enable := make([]byte, 4)
 	binary.LittleEndian.PutUint32(enable, contextID)
 	dataConn.send(op, 5, enable)
-	go p.recordLoop(ctx, dataConn, out)
+	select {
+	case packet := <-dataConn.events:
+		if len(packet) < 32 || packet[0] != 1 || packet[1] != 4 {
+			_ = dataConn.Close()
+			cancel()
+			return fmt.Errorf("enable RECORD context: unexpected reply %v", packet)
+		}
+	case <-time.After(3 * time.Second):
+		_ = dataConn.Close()
+		cancel()
+		return fmt.Errorf("enable RECORD context: timed out waiting for StartOfData")
+	}
+	go p.recordLoop(captureCtx, dataConn, out)
 	go func() {
-		<-ctx.Done()
-		p.conn.send(op, 6, enable)
-		p.conn.send(op, 7, enable)
+		<-captureCtx.Done()
+		_ = p.conn.sendChecked(op, 6, enable)
+		_ = p.conn.sendChecked(op, 7, enable)
 		_ = dataConn.Close()
 	}()
 	return nil
 }
 
-func (p *x11Platform) StopCapture() error { return nil }
+func (p *x11Platform) StopCapture() error {
+	p.mu.Lock()
+	cancel := p.captureCancel
+	p.captureCancel = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
 
 func (p *x11Platform) recordLoop(ctx context.Context, dataConn *x11Conn, out chan<- event.InputEvent) {
 	for {
@@ -205,12 +242,18 @@ func (p *x11Platform) recordLoop(ctx context.Context, dataConn *x11Conn, out cha
 		case <-ctx.Done():
 			return
 		case packet := <-dataConn.events:
-			if len(packet) < 32 || packet[0] != 1 || packet[1] != 0 {
+			if len(packet) < 32 || packet[0] != 1 {
+				continue
+			}
+			if packet[1] == 5 {
+				return
+			}
+			if packet[1] != 0 || len(packet) <= 32 {
 				continue
 			}
 			length := int(binary.LittleEndian.Uint32(packet[4:8])) * 4
 			payload := packet[32:]
-			if length < len(payload) {
+			if length >= 0 && length < len(payload) {
 				payload = payload[:length]
 			}
 			for i := 0; i+32 <= len(payload); i += 32 {

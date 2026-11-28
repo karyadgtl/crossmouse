@@ -107,6 +107,19 @@ func NewWithInterface(service Service, iface *net.Interface) (*MDNS, error) {
 
 func (m *MDNS) Peers() <-chan Peer { return m.peers }
 
+func (m *MDNS) Snapshot() []Peer {
+	m.mu.Lock()
+	peers := make([]Peer, 0, len(m.cache))
+	for _, entry := range m.cache {
+		if !entry.peer.Lost {
+			peers = append(peers, entry.peer)
+		}
+	}
+	m.mu.Unlock()
+	sort.Slice(peers, func(i, j int) bool { return peers[i].DeviceID < peers[j].DeviceID })
+	return peers
+}
+
 func (m *MDNS) Start(ctx context.Context) error {
 	addr := &net.UDPAddr{IP: net.ParseIP(mdnsGroup), Port: mdnsPort}
 	conn, err := net.ListenMulticastUDP("udp4", m.iface, addr)

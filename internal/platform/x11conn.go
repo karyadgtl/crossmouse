@@ -26,13 +26,14 @@ type x11Conn struct {
 	screenW    uint16
 	screenH    uint16
 
-	writeMu   sync.Mutex
-	seq       atomic.Uint32
-	pendingMu sync.Mutex
-	pending   map[uint16]chan []byte
-	events    chan []byte
-	done      chan struct{}
-	closed    atomic.Bool
+	writeMu     sync.Mutex
+	seq         atomic.Uint32
+	resourceSeq atomic.Uint32
+	pendingMu   sync.Mutex
+	pending     map[uint16]chan []byte
+	events      chan []byte
+	done        chan struct{}
+	closed      atomic.Bool
 }
 
 func connectX11(display string) (*x11Conn, error) {
@@ -140,7 +141,7 @@ func (c *x11Conn) setup(cookie []byte) error {
 	if _, err := io.ReadFull(c.conn, head); err != nil {
 		return fmt.Errorf("X setup header: %w", err)
 	}
-	length := binary.LittleEndian.Uint32(head[4:8])
+	length := binary.LittleEndian.Uint16(head[6:8])
 	extra := make([]byte, int(length)*4)
 	if _, err := io.ReadFull(c.conn, extra); err != nil {
 		return fmt.Errorf("X setup body: %w", err)
@@ -158,14 +159,15 @@ func (c *x11Conn) setup(cookie []byte) error {
 	if len(extra) < 40 {
 		return fmt.Errorf("short X setup reply")
 	}
-	c.resourceID = binary.LittleEndian.Uint32(extra[8:12])
-	c.idMask = binary.LittleEndian.Uint32(extra[12:16])
-	vendorLen := int(binary.LittleEndian.Uint16(extra[20:22]))
-	numScreens := int(extra[24])
-	c.minKeycode = extra[36]
-	c.maxKeycode = extra[37]
+	c.resourceID = binary.LittleEndian.Uint32(extra[4:8])
+	c.idMask = binary.LittleEndian.Uint32(extra[8:12])
+	vendorLen := int(binary.LittleEndian.Uint16(extra[16:18]))
+	numScreens := int(extra[20])
+	numFormats := int(extra[21])
+	c.minKeycode = extra[26]
+	c.maxKeycode = extra[27]
 	p := 32 + ((vendorLen + 3) / 4 * 4)
-	p += 8 * int(extra[25])
+	p += 8 * numFormats
 	if numScreens < 1 || p+24 > len(extra) {
 		return fmt.Errorf("X setup has no usable screen")
 	}
@@ -252,11 +254,11 @@ func (c *x11Conn) fail(err error) {
 }
 
 func (c *x11Conn) newID() uint32 {
-	return c.resourceID | (c.seq.Add(1) & c.idMask)
+	return c.resourceID | (c.resourceSeq.Add(1) & c.idMask)
 }
 
 func (c *x11Conn) send(opcode, field byte, body []byte) uint16 {
-	length := uint16((len(body) + 3) / 4)
+	length := uint16(1 + (len(body)+3)/4)
 	req := make([]byte, 4)
 	req[0] = opcode
 	req[1] = field
@@ -267,10 +269,54 @@ func (c *x11Conn) send(opcode, field byte, body []byte) uint16 {
 	}
 	c.writeMu.Lock()
 	seq := uint16(c.seq.Add(1))
-	binary.LittleEndian.PutUint16(req[2:4], seq)
 	_, _ = c.conn.Write(req)
 	c.writeMu.Unlock()
 	return seq
+}
+
+func (c *x11Conn) sendChecked(opcode, field byte, body []byte) error {
+	ch := make(chan []byte, 1)
+	c.pendingMu.Lock()
+	seq := uint16(c.seq.Add(1))
+	c.pending[seq] = ch
+	c.pendingMu.Unlock()
+
+	length := uint16(1 + (len(body)+3)/4)
+	req := make([]byte, 4)
+	req[0] = opcode
+	req[1] = field
+	binary.LittleEndian.PutUint16(req[2:4], length)
+	req = append(req, body...)
+	for len(req)%4 != 0 {
+		req = append(req, 0)
+	}
+	c.writeMu.Lock()
+	_, err := c.conn.Write(req)
+	c.writeMu.Unlock()
+	if err != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, seq)
+		c.pendingMu.Unlock()
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := c.call(ctx, 43, 0, nil); err != nil {
+		select {
+		case packet := <-ch:
+			return fmt.Errorf("X request %d failed: error code %d (barrier: %v)", opcode, packet[1], err)
+		default:
+			return err
+		}
+	}
+	select {
+	case packet := <-ch:
+		if len(packet) > 1 && packet[0] == 0 {
+			return fmt.Errorf("X request %d failed: error code %d", opcode, packet[1])
+		}
+	default:
+	}
+	return nil
 }
 
 func (c *x11Conn) call(ctx context.Context, opcode, field byte, body []byte) ([]byte, error) {
@@ -280,7 +326,7 @@ func (c *x11Conn) call(ctx context.Context, opcode, field byte, body []byte) ([]
 	c.pending[seq] = ch
 	c.pendingMu.Unlock()
 
-	length := uint16((len(body) + 3) / 4)
+	length := uint16(1 + (len(body)+3)/4)
 	req := make([]byte, 4)
 	req[0] = opcode
 	req[1] = field
@@ -290,7 +336,6 @@ func (c *x11Conn) call(ctx context.Context, opcode, field byte, body []byte) ([]
 		req = append(req, 0)
 	}
 	c.writeMu.Lock()
-	binary.LittleEndian.PutUint16(req[2:4], seq)
 	_, err := c.conn.Write(req)
 	c.writeMu.Unlock()
 	if err != nil {
@@ -300,8 +345,11 @@ func (c *x11Conn) call(ctx context.Context, opcode, field byte, body []byte) ([]
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case packet, ok := <-ch:
-		if !ok || len(packet) < 8 || packet[0] != 1 {
-			return nil, fmt.Errorf("X request %d failed", opcode)
+		if !ok || len(packet) < 8 {
+			return nil, fmt.Errorf("X request %d failed: no reply", opcode)
+		}
+		if packet[0] != 1 {
+			return nil, fmt.Errorf("X request %d failed: error code %d", opcode, packet[1])
 		}
 		return packet, nil
 	}
@@ -320,7 +368,42 @@ func (c *x11Conn) queryExtension(name string) (uint8, uint8, error) {
 	if len(reply) < 12 || reply[8] == 0 {
 		return 0, 0, fmt.Errorf("X extension %s is unavailable", name)
 	}
-	return reply[8], reply[9], nil
+	return reply[9], reply[10], nil
+}
+
+func (c *x11Conn) recordQueryVersion(ctx context.Context, op uint8) error {
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint16(body[0:2], 1)
+	binary.LittleEndian.PutUint16(body[2:4], 13)
+	reply, err := c.call(ctx, op, 0, body)
+	if err != nil {
+		return err
+	}
+	if len(reply) < 12 {
+		return fmt.Errorf("short RecordQueryVersion reply")
+	}
+	return nil
+}
+
+func (c *x11Conn) createInputWindow() (uint32, error) {
+	id := c.newID()
+	body := make([]byte, 28)
+	binary.LittleEndian.PutUint32(body[0:4], id)
+	binary.LittleEndian.PutUint32(body[4:8], c.root)
+	binary.LittleEndian.PutUint16(body[12:14], 1)
+	binary.LittleEndian.PutUint16(body[14:16], 1)
+	binary.LittleEndian.PutUint16(body[18:20], 2)
+	if err := c.sendChecked(1, 0, body); err != nil {
+		return 0, err
+	}
+	mask := make([]byte, 12)
+	binary.LittleEndian.PutUint32(mask[0:4], id)
+	binary.LittleEndian.PutUint32(mask[4:8], 1<<11)
+	binary.LittleEndian.PutUint32(mask[8:12], 1<<16|1<<19)
+	if err := c.sendChecked(2, 0, mask); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (c *x11Conn) internAtom(name string) (uint32, error) {
@@ -362,14 +445,11 @@ func (c *x11Conn) fakeMotion(x, y int) error {
 	if err != nil {
 		return err
 	}
-	body := make([]byte, 10)
-	none := int16(-1)
-	binary.LittleEndian.PutUint16(body[0:2], uint16(none))
-	binary.LittleEndian.PutUint16(body[2:4], uint16(int16(x)))
-	binary.LittleEndian.PutUint16(body[4:6], uint16(int16(y)))
-	binary.LittleEndian.PutUint32(body[6:10], 0)
-	c.send(op, 2, body)
-	return nil
+	body := make([]byte, 32)
+	body[0] = 6
+	binary.LittleEndian.PutUint16(body[20:22], uint16(int16(x)))
+	binary.LittleEndian.PutUint16(body[22:24], uint16(int16(y)))
+	return c.sendChecked(op, 2, body)
 }
 
 func (c *x11Conn) fakeButton(button uint8, pressed bool) error {
@@ -377,14 +457,14 @@ func (c *x11Conn) fakeButton(button uint8, pressed bool) error {
 	if err != nil {
 		return err
 	}
-	body := make([]byte, 8)
-	body[0] = button
+	body := make([]byte, 32)
 	if pressed {
-		body[1] = 1
+		body[0] = 4
+	} else {
+		body[0] = 5
 	}
-	binary.LittleEndian.PutUint32(body[4:8], 0)
-	c.send(op, 3, body)
-	return nil
+	body[1] = button
+	return c.sendChecked(op, 2, body)
 }
 
 func (c *x11Conn) fakeKey(keycode uint8, pressed bool) error {
@@ -392,14 +472,14 @@ func (c *x11Conn) fakeKey(keycode uint8, pressed bool) error {
 	if err != nil {
 		return err
 	}
-	body := make([]byte, 8)
-	body[0] = keycode
+	body := make([]byte, 32)
 	if pressed {
-		body[1] = 1
+		body[0] = 2
+	} else {
+		body[0] = 3
 	}
-	binary.LittleEndian.PutUint32(body[4:8], 0)
-	c.send(op, 4, body)
-	return nil
+	body[1] = keycode
+	return c.sendChecked(op, 2, body)
 }
 
 func (c *x11Conn) Close() error {

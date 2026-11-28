@@ -335,20 +335,31 @@ func (p *waylandPlatform) watchActivation(ctx context.Context, session string) {
 		if err != nil {
 			return
 		}
-		if len(msg.Body) >= 4 {
-			position, _, err := decodeDBusValue(msg.Body[4:], 0, "a{sv}")
-			if err == nil {
-				if point, ok := portalCursorPosition(position.(map[string]any)); ok {
-					p.mu.Lock()
-					p.cursor = point
-					p.mu.Unlock()
-				}
+		handle, next, err := decodeDBusValue(msg.Body, 0, "o")
+		if err != nil || handle.(string) != session {
+			continue
+		}
+		options, _, err := decodeDBusValue(msg.Body, next, "a{sv}")
+		if err == nil {
+			if point, ok := portalCursorPosition(options.(map[string]any)); ok {
+				p.mu.Lock()
+				p.cursor = point
+				p.mu.Unlock()
 			}
 		}
 		p.mu.Lock()
 		p.active = true
 		p.mu.Unlock()
-		_, _ = p.dbus.WaitSignal(ctx, "org.freedesktop.portal.InputCapture", "Deactivated", session)
+		for {
+			deactivated, err := p.dbus.WaitSignal(ctx, "org.freedesktop.portal.InputCapture", "Deactivated", "")
+			if err != nil {
+				return
+			}
+			handle, _, err := decodeDBusValue(deactivated.Body, 0, "o")
+			if err == nil && handle.(string) == session {
+				break
+			}
+		}
 		p.mu.Lock()
 		p.active = false
 		p.mu.Unlock()

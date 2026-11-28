@@ -17,6 +17,7 @@ import (
 	"github.com/karyadgtl/crossmouse/internal/debuglog"
 	"github.com/karyadgtl/crossmouse/internal/discovery"
 	"github.com/karyadgtl/crossmouse/internal/platform"
+	"github.com/karyadgtl/crossmouse/internal/ui"
 )
 
 const version = "2.0.0"
@@ -35,6 +36,8 @@ func run(args []string) error {
 	check := flags.Bool("check", false, "validate the config and local platform, then exit")
 	printLayout := flags.Bool("print-layout", false, "print the configured monitor graph as JSON, then exit")
 	debug := flags.Bool("debug", false, "write debug.log beside the config file")
+	uiEnabled := flags.Bool("ui", false, "serve a loopback dashboard and open it in the default browser")
+	uiPort := flags.Int("ui-port", 0, "dashboard port on 127.0.0.1 (0 = random)")
 	showVersion := flags.Bool("version", false, "print the version and exit")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -85,18 +88,47 @@ func run(args []string) error {
 		_ = plat.Close()
 		return err
 	}
+	var logger *debuglog.Logger
 	if cfg.Debug {
-		logger, err := debuglog.New(filepath.Join(filepath.Dir(path), "debug.log"))
-		if err != nil {
-			_ = application.Close()
-			return err
-		}
+		logger, err = debuglog.New(filepath.Join(filepath.Dir(path), "debug.log"))
+	} else if *uiEnabled {
+		logger, err = debuglog.New("")
+	}
+	if err != nil {
+		_ = application.Close()
+		return err
+	}
+	if logger != nil {
 		application.SetLogger(logger)
 		defer func() { _ = logger.Close() }()
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if *uiEnabled {
+		listener, listenErr := ui.Listen(*uiPort)
+		if listenErr != nil {
+			_ = application.Close()
+			return listenErr
+		}
+		dashboard, dashboardErr := ui.New(ui.NewAppBackend(application, path, logger), version)
+		if dashboardErr != nil {
+			_ = listener.Close()
+			_ = application.Close()
+			return dashboardErr
+		}
+		dashboardURL := "http://" + listener.Addr().String() + "/"
+		go func() {
+			if serveErr := dashboard.Serve(ctx, listener); serveErr != nil {
+				fmt.Fprintln(os.Stderr, "crossmouse dashboard:", serveErr)
+				cancel()
+			}
+		}()
+		fmt.Printf("CrossMouse dashboard: %s\n", dashboardURL)
+		if browserErr := ui.OpenBrowser(dashboardURL); browserErr != nil {
+			fmt.Fprintf(os.Stderr, "crossmouse: could not open browser: %v\n", browserErr)
+		}
+	}
 	fmt.Printf("CrossMouse %s: %s on %s, monitors %v\n", version, cfg.DeviceID, plat.Name(), cfg.MonitorIDs())
 	err = application.Run(ctx)
 	_ = finder.Close()

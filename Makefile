@@ -2,7 +2,7 @@ VERSION ?= 2.0.0
 GO ?= go
 SUDO ?= sudo
 
-.PHONY: help build build-linux build-windows install install-linux install-windows run test clean
+.PHONY: help build build-linux build-windows install install-linux install-windows run test live-x11 live-wayland smoke-windows clean
 
 help:
 	@echo "CrossMouse targets:"
@@ -13,10 +13,22 @@ help:
 	@echo "  make install-linux    - build and install the .deb (SUDO=$(SUDO))"
 	@echo "  make install-windows  - build and install to LOCALAPPDATA (Windows)"
 	@echo "  make run              - run from the source tree"
+	@echo "  make live-x11         - run X11 live injection, capture and clipboard tests"
+	@echo "  make live-wayland     - run Wayland portal live tests when a session bus exists"
+	@echo "  make smoke-windows    - build and smoke-test the Windows CLI (Windows/CI)"
 	@echo "  make clean            - remove build artifacts"
 
 test:
 	$(GO) test ./...
+
+live-x11:
+	./scripts/live-x11.sh
+
+live-wayland:
+	./scripts/live-wayland.sh
+
+smoke-windows:
+	powershell -ExecutionPolicy Bypass -NoProfile -File packaging/smoke-windows.ps1
 
 build:
 	mkdir -p dist
