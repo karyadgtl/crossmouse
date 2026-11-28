@@ -223,23 +223,22 @@ func (c *Conn) Read() (Message, error) {
 	}
 	var salt [32]byte
 	copy(salt[:], header[18:50])
-	if !c.saltSet {
-		c.salt = salt
-		c.key = DeriveKey(c.secret, salt)
-		c.saltSet = true
+	key := c.key
+	firstFrame := !c.saltSet
+	if firstFrame {
+		key = DeriveKey(c.secret, salt)
 	} else if salt != c.salt {
 		return Message{}, ErrSaltChanged
 	}
 	if seq <= c.readSeq {
 		return Message{}, fmt.Errorf("%w: sequence %d after %d", ErrProtocol, seq, c.readSeq)
 	}
-	c.readSeq = seq
 
 	sealed := make([]byte, int(n)+16)
 	if _, err := io.ReadFull(c.Conn, sealed); err != nil {
 		return Message{}, err
 	}
-	block, err := aes.NewCipher(c.key[:])
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return Message{}, err
 	}
@@ -251,6 +250,12 @@ func (c *Conn) Read() (Message, error) {
 	if err != nil {
 		return Message{}, fmt.Errorf("%w: %v", ErrAuthentication, err)
 	}
+	if firstFrame {
+		c.salt = salt
+		c.key = key
+		c.saltSet = true
+	}
+	c.readSeq = seq
 	payload, err := event.Decode(t, data)
 	if err != nil {
 		return Message{}, err

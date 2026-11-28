@@ -15,23 +15,40 @@ import (
 	"github.com/karyadgtl/crossmouse/internal/event"
 )
 
+type eisRegion struct {
+	offsetX uint32
+	offsetY uint32
+	width   uint32
+	height  uint32
+}
+
+var errEISAbsoluteUnavailable = fmt.Errorf("EIS absolute pointer is unavailable")
+
 type eisConn struct {
-	conn       net.Conn
-	sender     bool
-	mu         sync.Mutex
-	stateMu    sync.Mutex
-	connection uint64
-	seat       uint64
-	device     uint64
-	pointer    uint64
-	button     uint64
-	keyboard   uint64
-	serial     uint32
-	sequence   uint32
-	bound      map[string]uint64
-	emulating  bool
-	events     chan event.InputEvent
-	closed     bool
+	conn            net.Conn
+	sender          bool
+	mu              sync.Mutex
+	stateMu         sync.Mutex
+	connection      uint64
+	seat            uint64
+	device          uint64
+	pointer         uint64
+	pointerAbsolute uint64
+	button          uint64
+	keyboard        uint64
+	scroll          uint64
+	regions         []eisRegion
+	serial          uint32
+	sequence        uint32
+	bound           map[string]uint64
+	emulating       bool
+	events          chan event.InputEvent
+	closed          bool
+}
+
+var eisInterfaces = []string{
+	"ei_connection", "ei_callback", "ei_seat", "ei_device", "ei_pointer",
+	"ei_pointer_absolute", "ei_scroll", "ei_button", "ei_keyboard",
 }
 
 var eisEpoch = time.Now()
@@ -74,7 +91,7 @@ func (c *eisConn) handshake() error {
 	}
 	c.write(0, 2, u32Args(contextType)...)
 	c.writeString(0, 3, "crossmouse")
-	for _, iface := range []string{"ei_connection", "ei_callback", "ei_seat", "ei_device", "ei_pointer", "ei_button", "ei_keyboard"} {
+	for _, iface := range eisInterfaces {
 		args := u32Args(1)
 		args = append(lengthPrefixed(iface), args...)
 		c.write(0, 4, args...)
@@ -168,7 +185,7 @@ func (c *eisConn) handleEvent(h eisHeader, args []byte) {
 			c.bound[name] |= mask
 		case 3:
 			var mask uint64
-			for _, name := range []string{"ei_pointer", "ei_button", "ei_keyboard"} {
+			for _, name := range []string{"ei_pointer", "ei_pointer_absolute", "ei_scroll", "ei_button", "ei_keyboard"} {
 				mask |= c.bound[name]
 			}
 			if mask != 0 {
@@ -177,10 +194,22 @@ func (c *eisConn) handleEvent(h eisHeader, args []byte) {
 		case 4:
 			if len(args) >= 8 {
 				c.device = binary.LittleEndian.Uint64(args[:8])
+				c.pointer, c.pointerAbsolute, c.button, c.keyboard, c.scroll = 0, 0, 0, 0, 0
+				c.regions = nil
 			}
 		}
 	case h.object == c.device && c.device != 0:
 		switch h.opcode {
+		case 4:
+			if len(args) < 20 {
+				return
+			}
+			c.regions = append(c.regions, eisRegion{
+				offsetX: binary.LittleEndian.Uint32(args[:4]),
+				offsetY: binary.LittleEndian.Uint32(args[4:8]),
+				width:   binary.LittleEndian.Uint32(args[8:12]),
+				height:  binary.LittleEndian.Uint32(args[12:16]),
+			})
 		case 5:
 			if len(args) < 12 {
 				return
@@ -193,10 +222,14 @@ func (c *eisConn) handleEvent(h eisHeader, args []byte) {
 			switch name {
 			case "ei_pointer":
 				c.pointer = id
+			case "ei_pointer_absolute":
+				c.pointerAbsolute = id
 			case "ei_button":
 				c.button = id
 			case "ei_keyboard":
 				c.keyboard = id
+			case "ei_scroll":
+				c.scroll = id
 			}
 		case 7:
 			if len(args) >= 4 {
@@ -214,27 +247,22 @@ func (c *eisConn) handleEvent(h eisHeader, args []byte) {
 		x := math.Float32frombits(binary.LittleEndian.Uint32(args[:4]))
 		y := math.Float32frombits(binary.LittleEndian.Uint32(args[4:8]))
 		c.emit(event.InputEvent{Kind: event.MoveRelative, DX: float64(x), DY: float64(y), Timestamp: time.Now().UnixMilli()})
+	case h.object == c.pointerAbsolute && c.pointerAbsolute != 0 && h.opcode == 1 && len(args) >= 8:
+		x := math.Float32frombits(binary.LittleEndian.Uint32(args[:4]))
+		y := math.Float32frombits(binary.LittleEndian.Uint32(args[4:8]))
+		c.emit(event.InputEvent{Kind: event.MoveAbsolute, X: float64(x), Y: float64(y), Timestamp: time.Now().UnixMilli()})
+	case h.object == c.scroll && c.scroll != 0 && h.opcode == 2 && len(args) >= 8:
+		x := int32(binary.LittleEndian.Uint32(args[:4]))
+		y := int32(binary.LittleEndian.Uint32(args[4:8]))
+		c.emit(event.InputEvent{Kind: event.Scroll, DX: float64(x) / 120, DY: float64(y) / 120, Timestamp: time.Now().UnixMilli()})
 	case h.object == c.button && c.button != 0 && h.opcode == 1 && len(args) >= 8:
 		button := binary.LittleEndian.Uint32(args[:4])
 		pressed := binary.LittleEndian.Uint32(args[4:8]) == 1
-		c.emit(event.InputEvent{Kind: event.Button, Button: eISButtonName(button), Pressed: pressed, Timestamp: time.Now().UnixMilli()})
+		c.emit(event.InputEvent{Kind: event.Button, Button: eisButtonName(button), Pressed: pressed, Timestamp: time.Now().UnixMilli()})
 	case h.object == c.keyboard && c.keyboard != 0 && h.opcode == 2 && len(args) >= 8:
 		code := binary.LittleEndian.Uint32(args[:4])
 		pressed := binary.LittleEndian.Uint32(args[4:8]) == 1
-		c.emit(event.InputEvent{Kind: event.Key, Key: eISKeyName(code), Pressed: pressed, Timestamp: time.Now().UnixMilli()})
-	}
-}
-
-func eISButtonName(code uint32) string {
-	switch code {
-	case 0x110:
-		return "left"
-	case 0x111:
-		return "right"
-	case 0x112:
-		return "middle"
-	default:
-		return fmt.Sprintf("button-%d", code)
+		c.emit(event.InputEvent{Kind: event.Key, Key: eisKeyName(code), Pressed: pressed, Timestamp: time.Now().UnixMilli()})
 	}
 }
 
@@ -269,7 +297,8 @@ func (c *eisConn) Inject(e event.InputEvent) error {
 	}
 	c.stateMu.Lock()
 	device, serial := c.device, c.serial
-	pointer, button, keyboard := c.pointer, c.button, c.keyboard
+	pointer, absolute, button, keyboard, scroll := c.pointer, c.pointerAbsolute, c.button, c.keyboard, c.scroll
+	regions := append([]eisRegion(nil), c.regions...)
 	start := !c.emulating
 	if start {
 		c.sequence++
@@ -288,16 +317,18 @@ func (c *eisConn) Inject(e event.InputEvent) error {
 		if pointer == 0 {
 			return fmt.Errorf("EIS pointer is unavailable")
 		}
-		args := make([]byte, 8)
-		binary.LittleEndian.PutUint32(args[0:4], math.Float32bits(float32(e.DX)))
-		binary.LittleEndian.PutUint32(args[4:8], math.Float32bits(float32(e.DY)))
-		c.write(pointer, 1, args...)
+		c.write(pointer, 1, eisFloatArgs(e.DX, e.DY)...)
+	case event.MoveAbsolute:
+		if absolute == 0 {
+			return errEISAbsoluteUnavailable
+		}
+		c.write(absolute, 1, eisFloatArgs(eisAbsolutePoint(e.X, e.Y, regions))...)
 	case event.Button:
 		if button == 0 {
 			return fmt.Errorf("EIS button device is unavailable")
 		}
-		code := map[string]uint32{"left": 0x110, "middle": 0x112, "right": 0x111}[e.Button]
-		if code == 0 {
+		code, ok := eisButtonCode(e.Button)
+		if !ok {
 			return fmt.Errorf("unknown button %q", e.Button)
 		}
 		state := uint32(0)
@@ -305,11 +336,16 @@ func (c *eisConn) Inject(e event.InputEvent) error {
 			state = 1
 		}
 		c.write(button, 1, u32Args(code, state)...)
+	case event.Scroll:
+		if scroll == 0 {
+			return fmt.Errorf("EIS scroll device is unavailable")
+		}
+		c.write(scroll, 2, u32Args(uint32(int32(e.DX*120)), uint32(int32(e.DY*120)))...)
 	case event.Key:
 		if keyboard == 0 {
 			return fmt.Errorf("EIS keyboard is unavailable")
 		}
-		code, ok := eISKeyCode(e.Key)
+		code, ok := eisKeyCode(e.Key)
 		if !ok {
 			return fmt.Errorf("unknown key %q", e.Key)
 		}
@@ -370,32 +406,50 @@ func readLengthString(data []byte) (string, int, error) {
 	return string(data[4 : 4+n]), 4 + ((n + 3) / 4 * 4), nil
 }
 
-var eisKeyCodes = map[string]uint32{
-	"a": 30, "b": 48, "c": 46, "d": 32, "e": 18, "f": 33, "g": 34, "h": 35,
-	"i": 23, "j": 36, "k": 37, "l": 38, "m": 50, "n": 49, "o": 24, "p": 25,
-	"q": 16, "r": 19, "s": 31, "t": 20, "u": 22, "v": 47, "w": 17, "x": 45, "y": 21, "z": 44,
-	"0": 11, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10,
-	"space": 57, "enter": 28, "escape": 1, "shift": 42, "ctrl": 29, "alt": 56, "super": 125,
-	"left": 105, "up": 103, "right": 106, "down": 108,
+func eisFloatArgs(x, y float64) []byte {
+	args := make([]byte, 8)
+	binary.LittleEndian.PutUint32(args[0:4], math.Float32bits(float32(x)))
+	binary.LittleEndian.PutUint32(args[4:8], math.Float32bits(float32(y)))
+	return args
 }
 
-func eISKeyCode(name string) (uint32, bool) {
-	code, ok := eisKeyCodes[name]
-	return code, ok
-}
-
-func eISKeyName(code uint32) string {
-	names := map[uint32]string{
-		1: "escape", 28: "enter", 29: "ctrl", 42: "shift", 56: "alt", 57: "space", 125: "super",
-		103: "up", 105: "left", 106: "right", 108: "down",
+// eisAbsolutePoint converts a desktop-wide point into the coordinate space
+// of the EIS region that contains it. Points outside all regions are clamped
+// into the first region so the compositor does not silently drop the motion.
+func eisAbsolutePoint(x, y float64, regions []eisRegion) (float64, float64) {
+	if len(regions) == 0 {
+		return x, y
 	}
-	if name, ok := names[code]; ok {
-		return name
-	}
-	for name, value := range eisKeyCodes {
-		if value == code {
-			return name
+	for _, r := range regions {
+		if x >= float64(r.offsetX) && x < float64(r.offsetX)+float64(r.width) &&
+			y >= float64(r.offsetY) && y < float64(r.offsetY)+float64(r.height) {
+			return x - float64(r.offsetX), y - float64(r.offsetY)
 		}
 	}
-	return fmt.Sprintf("key-%d", code)
+	r := regions[0]
+	maxX := float64(r.offsetX + r.width)
+	maxY := float64(r.offsetY + r.height)
+	if r.width > 0 {
+		maxX--
+	}
+	if r.height > 0 {
+		maxY--
+	}
+	if x < float64(r.offsetX) {
+		x = float64(r.offsetX)
+	} else if x > maxX {
+		x = maxX
+	}
+	if y < float64(r.offsetY) {
+		y = float64(r.offsetY)
+	} else if y > maxY {
+		y = maxY
+	}
+	return x - float64(r.offsetX), y - float64(r.offsetY)
+}
+
+func (c *eisConn) hasAbsolutePointer() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.pointerAbsolute != 0
 }

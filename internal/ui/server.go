@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/karyadgtl/crossmouse/internal/topology"
 )
 
 const (
@@ -219,6 +221,35 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowed(w, http.MethodGet, http.MethodPost)
 		}
+	case "/api/connection":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.connection(w, r)
+	case "/api/debug":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.debug(w, r)
+	case "/api/secret":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		s.secret(w, r)
+	case "/api/topology":
+		switch r.Method {
+		case http.MethodGet:
+			cfg, err := s.backend.Config()
+			if err != nil {
+				writeBackendError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, cfg.Layout())
+		case http.MethodPut, http.MethodPost:
+			s.saveTopology(w, r)
+		default:
+			methodNotAllowed(w, http.MethodGet, http.MethodPut)
+		}
 	case "/api/peers":
 		if !requireMethod(w, r, http.MethodGet) {
 			return
@@ -266,6 +297,160 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 	}
+}
+
+func (s *Server) connection(w http.ResponseWriter, r *http.Request) {
+	data, err := readBody(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var request struct {
+		Action string `json:"action"`
+		Role   string `json:"role,omitempty"`
+	}
+	if err := decodeStrict(data, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid connection request: "+err.Error())
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(request.Action))
+	role := strings.ToLower(strings.TrimSpace(request.Role))
+	switch action {
+	case "connect":
+		if role != RoleListener && role != RoleController {
+			writeError(w, http.StatusBadRequest, "role must be listener or controller")
+			return
+		}
+	case "disconnect":
+	default:
+		writeError(w, http.StatusBadRequest, "action must be connect or disconnect")
+		return
+	}
+	controller, ok := s.backend.(ConnectionController)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "connect/disconnect needs app.go integration")
+		return
+	}
+	if action == "connect" {
+		err = controller.Connect(r.Context(), role)
+	} else {
+		err = controller.Disconnect(r.Context())
+	}
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"action": action, "role": role, "connected": action == "connect"})
+}
+
+func (s *Server) debug(w http.ResponseWriter, r *http.Request) {
+	data, err := readBody(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var request struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeStrict(data, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid debug request: "+err.Error())
+		return
+	}
+	if request.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled is required")
+		return
+	}
+	enabled := *request.Enabled
+	if controller, ok := s.backend.(DebugController); ok {
+		if err := controller.SetDebug(r.Context(), enabled); err != nil {
+			writeBackendError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "restart_required": false})
+		return
+	}
+	cfg, err := s.backend.Config()
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	next := *cfg
+	next.Debug = enabled
+	payload, err := json.Marshal(&next)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.backend.SetConfig(payload); err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "restart_required": true})
+}
+
+func (s *Server) secret(w http.ResponseWriter, r *http.Request) {
+	provider, ok := s.backend.(SecretProvider)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "secret reveal needs backend integration")
+		return
+	}
+	secret, err := provider.Secret()
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"secret": secret})
+}
+
+func (s *Server) saveTopology(w http.ResponseWriter, r *http.Request) {
+	data, err := readBody(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var layout topology.Layout
+	if err := decodeStrict(data, &layout); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid topology: "+err.Error())
+		return
+	}
+	cfg, err := s.backend.Config()
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	next := *cfg
+	next.LayoutVersion = layout.Version
+	next.Monitors = append([]topology.Monitor(nil), layout.Monitors...)
+	next.Neighbors = cloneTopologyMap(layout.Neighbors)
+	if err := next.Validate(); err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	payload, err := json.Marshal(&next)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.backend.SetConfig(payload); err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_required": true})
+}
+
+func cloneTopologyMap(src topology.Map) topology.Map {
+	if src == nil {
+		return topology.Map{}
+	}
+	dst := make(topology.Map, len(src))
+	for monitorID, byEdge := range src {
+		edges := make(map[topology.Edge]topology.Neighbor, len(byEdge))
+		for edge, neighbor := range byEdge {
+			edges[edge] = neighbor
+		}
+		dst[monitorID] = edges
+	}
+	return dst
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {

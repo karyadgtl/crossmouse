@@ -12,6 +12,7 @@
 <nav id="tabs" aria-label="Dashboard sections">
 <button type="button" data-tab="status" class="active">Status</button>
 <button type="button" data-tab="peers">Peers</button>
+<button type="button" data-tab="topology">Topology</button>
 <button type="button" data-tab="config">Config</button>
 <button type="button" data-tab="events">Events</button>
 </nav>
@@ -21,7 +22,8 @@
 <section id="status" class="view active">
 <div class="grid">
 <div class="card"><h2>Device</h2><dl><dt>Device ID</dt><dd id="device-id">—</dd><dt>Platform</dt><dd id="platform">—</dd><dt>Layout version</dt><dd id="layout-version">—</dd></dl></div>
-<div class="card"><h2>Control</h2><dl><dt>Active controller</dt><dd id="active-controller">—</dd><dt>Link state</dt><dd id="link-state">—</dd><dt>Handoff mode</dt><dd id="handoff-mode">—</dd><dt>Handoff target</dt><dd id="handoff-target">—</dd><dt>Path</dt><dd id="handoff-path">—</dd></dl></div>
+<div class="card"><h2>Connection</h2><button type="button" id="connect-button" class="primary connect-switch">Connect</button><div class="actions"><label for="role-select">Role</label><select id="role-select"><option value="listener">Listener</option><option value="controller">Controller</option></select></div><p id="connection-message" class="hint"></p></div>
+<div class="card"><h2>Control</h2><dl><dt>Connection</dt><dd id="connection-state">—</dd><dt>Role</dt><dd id="current-role">—</dd><dt>Debug</dt><dd id="debug-state">—</dd><dt>Active controller</dt><dd id="active-controller">—</dd><dt>Link state</dt><dd id="link-state">—</dd><dt>Handoff mode</dt><dd id="handoff-mode">—</dd><dt>Handoff target</dt><dd id="handoff-target">—</dd><dt>Path</dt><dd id="handoff-path">—</dd></dl></div>
 <div class="card"><h2>Connected peers</h2><p id="connected-peers" class="metric">0</p><div class="handoff"><label for="handoff-target-select">Hand off to</label><select id="handoff-target-select"><option value="">No connected peers</option></select><button type="button" id="handoff-button">Hand off</button><span id="handoff-message" class="hint"></span></div></div>
 <div class="card"><h2>Monitor layout</h2><ul id="monitors" class="monitors"><li>None configured</li></ul></div>
 </div>
@@ -29,8 +31,12 @@
 <section id="peers" class="view">
 <div class="card"><h2>Discovered peers</h2><table><thead><tr><th>Device ID</th><th>Address</th><th>Connection</th><th>Layout version</th><th>Last seen</th></tr></thead><tbody id="peers-body"><tr><td colspan="5">No peers discovered</td></tr></tbody></table></div>
 </section>
+<section id="topology" class="view">
+<div class="card wide"><h2>Monitor topology</h2><p class="hint">Edit monitor geometry and the neighbour reached through each screen edge. Layout changes require a restart.</p><div class="actions"><label for="topology-version">Layout version</label><input id="topology-version" type="number" min="1" step="1"><button type="button" id="topology-add-monitor">Add monitor</button></div><div id="topology-monitors"></div><div class="actions"><button type="button" id="topology-save" class="primary">Save topology</button><span id="topology-message" class="hint"></span></div></div>
+</section>
 <section id="config" class="view">
 <div class="card wide"><h2>JSON configuration</h2><p class="hint">The shared secret is masked. Leave the masked value in place to keep it. Changes to identity, port, secret or layout require a restart.</p><textarea id="config-text" spellcheck="false" aria-label="Configuration JSON"></textarea><div class="actions"><button type="button" id="config-save">Validate and save</button><span id="config-message" class="hint"></span></div></div>
+<div class="card wide"><h2>Controls</h2><div class="control-grid"><label><span>Debug logging</span><input id="debug-toggle" type="checkbox"></label><span id="debug-message" class="hint"></span><label for="secret-field"><span>Shared secret</span><input id="secret-field" type="password" readonly aria-label="Shared secret"></label></div><div class="actions"><button type="button" id="secret-view">View</button><button type="button" id="secret-copy">Copy</button><span id="secret-message" class="hint"></span></div><p class="hint">The secret is revealed only to this token-gated dashboard session.</p></div>
 </section>
 <section id="events" class="view">
 <div class="card wide"><h2>Recent events</h2><pre id="log-lines">No events yet</pre></div>

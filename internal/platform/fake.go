@@ -11,15 +11,16 @@ import (
 
 // Fake is an in-memory platform used by controller and mesh tests.
 type Fake struct {
-	layout   topology.Layout
-	mu       sync.Mutex
-	position topology.Point
-	out      chan<- event.InputEvent
-	injected []event.InputEvent
-	held     map[string]bool
-	grabbed  bool
-	clipText string
-	capture  bool
+	layout       topology.Layout
+	mu           sync.Mutex
+	position     topology.Point
+	out          chan<- event.InputEvent
+	injected     []event.InputEvent
+	held         map[string]bool
+	grabbed      bool
+	cursorHidden bool
+	clipText     string
+	capture      bool
 }
 
 func NewFake(layout topology.Layout) *Fake {
@@ -150,6 +151,26 @@ func (f *Fake) Grabbed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.grabbed
+}
+
+func (f *Fake) HideCursor() error {
+	f.mu.Lock()
+	f.cursorHidden = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fake) ShowCursor() error {
+	f.mu.Lock()
+	f.cursorHidden = false
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fake) CursorHidden() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cursorHidden
 }
 
 func (f *Fake) Capturing() bool {

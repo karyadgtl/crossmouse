@@ -25,5 +25,6 @@
   "clipboard": true,
   "debug": false,
   "panic_hotkey": "ctrl+alt+shift+q",
-  "portal_token": ""
+  "portal_token": "",
+  "_user_config": "Linux: $XDG_CONFIG_HOME/crossmouse/config.json (default ~/.config/crossmouse/config.json); Windows: %APPDATA%\\crossmouse\\config.json"
 }

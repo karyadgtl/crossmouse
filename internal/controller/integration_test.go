@@ -73,13 +73,17 @@ func TestThreeDeviceHandoffPathAndClipboard(t *testing.T) {
 			Neighbors: topology.Map{"a": {topology.EdgeRight: {DeviceID: "b", MonitorID: "b"}}},
 		},
 		"b": {
-			Version:   1,
-			Monitors:  []topology.Monitor{{ID: "b", Width: 1920, Height: 1080, Scale: 1}},
-			Neighbors: topology.Map{"b": {topology.EdgeRight: {DeviceID: "c", MonitorID: "c"}}},
+			Version:  1,
+			Monitors: []topology.Monitor{{ID: "b", Width: 1920, Height: 1080, Scale: 1}},
+			Neighbors: topology.Map{"b": {
+				topology.EdgeLeft:  {DeviceID: "a", MonitorID: "a"},
+				topology.EdgeRight: {DeviceID: "c", MonitorID: "c"},
+			}},
 		},
 		"c": {
-			Version:  1,
-			Monitors: []topology.Monitor{{ID: "c", Width: 1920, Height: 1080, Scale: 1}},
+			Version:   1,
+			Monitors:  []topology.Monitor{{ID: "c", Width: 1920, Height: 1080, Scale: 1}},
+			Neighbors: topology.Map{"c": {topology.EdgeLeft: {DeviceID: "b", MonitorID: "b"}}},
 		},
 	}
 
@@ -182,11 +186,17 @@ func TestThreeDeviceHandoffPathAndClipboard(t *testing.T) {
 	}
 	waitFor(t, "b to receive handoff", func() bool { return controllers["b"].State().Mode == "receiving" })
 
-	if err := platforms["b"].Move(topology.Point{X: 1919, Y: 500}); err != nil {
-		t.Fatal(err)
-	}
-	if err := platforms["b"].Move(topology.Point{X: 1920, Y: 500}); err != nil {
-		t.Fatal(err)
+	bToken := controllers["b"].State().Token
+	for _, point := range []topology.Point{{X: 1919, Y: 500}, {X: 1920, Y: 500}} {
+		msg := transport.Message{
+			Type: event.TypeInput,
+			Payload: &event.Input{Token: bToken, Events: []event.InputEvent{
+				{Kind: event.MoveAbsolute, X: point.X, Y: point.Y},
+			}},
+		}
+		if err := controllers["b"].HandleMessage(ctx, "a", msg); err != nil {
+			t.Fatal(err)
+		}
 	}
 	waitFor(t, "c to receive handoff", func() bool { return controllers["c"].State().Mode == "receiving" })
 

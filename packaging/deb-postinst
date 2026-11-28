@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+SOURCE=/etc/crossmouse/config.json
+
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    HOME_DIR="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    if [ -n "$HOME_DIR" ]; then
+        CONFIG_DIR="$HOME_DIR/.config/crossmouse"
+        CONFIG_PATH="$CONFIG_DIR/config.json"
+        mkdir -p "$CONFIG_DIR"
+        chown "$SUDO_USER" "$CONFIG_DIR"
+        if [ ! -e "$CONFIG_PATH" ]; then
+            cp "$SOURCE" "$CONFIG_PATH"
+            chown "$SUDO_USER" "$CONFIG_PATH"
+            chmod 600 "$CONFIG_PATH"
+        fi
+    fi
+fi
+
+exit 0

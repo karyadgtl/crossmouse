@@ -1,0 +1,14 @@
+[Unit]
+Description=CrossMouse input sharing dashboard
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+Environment=BROWSER=none
+ExecStart=%h/.local/bin/crossmouse --config %h/.config/crossmouse/config.json --ui
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

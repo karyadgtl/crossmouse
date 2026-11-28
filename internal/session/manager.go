@@ -61,6 +61,7 @@ type Manager struct {
 	peers    map[string]*peer
 	known    map[string]string
 	active   string
+	paused   bool
 	inbound  chan Inbound
 	events   chan PeerEvent
 	listener net.Listener
@@ -225,6 +226,7 @@ func (m *Manager) retryLoop() {
 			return
 		case <-ticker.C:
 			m.mu.RLock()
+			paused := m.paused
 			var targets []struct{ id, addr string }
 			for id, addr := range m.known {
 				if _, connected := m.peers[id]; !connected && m.selfID < id {
@@ -232,6 +234,9 @@ func (m *Manager) retryLoop() {
 				}
 			}
 			m.mu.RUnlock()
+			if paused {
+				continue
+			}
 			sort.Slice(targets, func(i, j int) bool { return targets[i].id < targets[j].id })
 			for _, target := range targets {
 				select {
@@ -246,7 +251,11 @@ func (m *Manager) retryLoop() {
 }
 
 func (m *Manager) dial(id, address string) {
-	ctx, cancel := context.WithTimeout(context.Background(), transport.HandshakeTTL)
+	m.dialContext(context.Background(), id, address)
+}
+
+func (m *Manager) dialContext(ctx context.Context, id, address string) {
+	ctx, cancel := context.WithTimeout(ctx, transport.HandshakeTTL)
 	defer cancel()
 	conn, hello, err := transport.Dial(ctx, address, m.secret, m.hello(), id)
 	if err != nil {
@@ -258,18 +267,48 @@ func (m *Manager) dial(id, address string) {
 // ConnectTo adds a peer explicitly, which is useful for tests and for
 // environments where multicast discovery is unavailable.
 func (m *Manager) ConnectTo(id, address string) error {
+	return m.ConnectToContext(context.Background(), id, address)
+}
+
+func (m *Manager) ConnectToContext(ctx context.Context, id, address string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if id == "" || id == m.selfID {
 		return fmt.Errorf("invalid peer id %q", id)
 	}
+	if address == "" {
+		return fmt.Errorf("missing address for %s", id)
+	}
 	m.mu.Lock()
 	m.known[id] = address
+	m.paused = false
 	m.mu.Unlock()
-	m.dial(id, address)
+	m.dialContext(ctx, id, address)
 	m.mu.RLock()
 	_, ok := m.peers[id]
 	m.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("could not connect to %s at %s", id, address)
+	}
+	return nil
+}
+
+func (m *Manager) Disconnect(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.paused = true
+	peers := make(map[string]*peer, len(m.peers))
+	for id, p := range m.peers {
+		peers[id] = p
+		delete(m.peers, id)
+	}
+	m.mu.Unlock()
+	for id, p := range peers {
+		_ = p.conn.Close()
+		m.emitPeerEvent(id, false)
 	}
 	return nil
 }

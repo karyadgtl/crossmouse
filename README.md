@@ -104,6 +104,11 @@ The startup line prints the chosen address, for example `CrossMouse dashboard: h
 | GET | `/api/peers` | discovered peers, connection state and layout versions |
 | GET | `/api/log?limit=100` | recent debug/event lines with the shared secret redacted |
 | POST | `/api/handoff` | `{"device_id":"cm-..."}` starts a handoff over an existing neighbour edge |
+| POST | `/api/connection` | `{"action":"connect","role":"listener"}` or `{"action":"disconnect"}`; role is advisory because mesh direction is decided by device ID |
+| POST | `/api/debug` | `{"enabled":true}` toggles debug logging |
+| GET | `/api/secret` | reveals the shared secret to the token-gated session for View/Copy |
+| GET | `/api/topology` | current monitor graph as `{"version":...,"monitors":[...],"neighbors":{...}}` |
+| PUT | `/api/topology` | validate and save a monitor graph |
 
 The pages cover status, config, recent events and peers. Config changes are validated before saving, but identity, port, shared secret, monitor and neighbour changes require a restart to affect the running mesh; the dashboard reports `restart_required`.
 
@@ -139,6 +144,12 @@ Transport is CrossMouse v2: binary frames with a magic header, HKDF-SHA256 key d
 - `make build-linux` builds `dist/crossmouse_<version>_amd64.deb` with `dpkg-deb`.
 - `make build-windows` builds `dist/crossmouse.exe` on Windows.
 - `.github/workflows/build.yml` runs Go tests/vet, live X11 and Wayland checks, the Windows CLI smoke test, and builds both packages.
+
+### Autostart
+
+- Linux: `packaging/enable-autostart.sh` copies the example config to `$XDG_CONFIG_HOME/crossmouse/config.json` when absent, installs `packaging/crossmouse.service` as a systemd user unit and enables it. `packaging/disable-autostart.sh` removes it.
+- Windows: `packaging/install-windows.ps1 -Autostart` seeds `%APPDATA%\crossmouse\config.json` and registers a Startup-folder shortcut via `packaging/register-startup.ps1`; `packaging/unregister-startup.ps1` removes it.
+- The `.deb` also ships the unit, helper scripts and an example config for new users under `/etc/skel/.config/crossmouse/`.
 
 ## Limitations
 

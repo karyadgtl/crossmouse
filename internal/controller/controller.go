@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -44,20 +45,22 @@ type Controller struct {
 	hotkey []string
 	debugf func(string, ...any)
 
-	mu           sync.Mutex
-	layout       topology.Layout
-	mode         string // idle, sending, receiving
-	target       string
-	token        string
-	path         []string
-	position     topology.Point
-	lastStep     topology.Point
-	monitorID    string
-	held         map[string]bool
-	seenTokens   map[string]time.Time
-	remoteActive map[string]string
-	remoteLayout map[string]map[string]topology.Monitor
-	captureDone  chan struct{}
+	mu            sync.Mutex
+	layout        topology.Layout
+	mode          string // idle, sending, receiving
+	target        string
+	token         string
+	path          []string
+	position      topology.Point
+	lastStep      topology.Point
+	monitorID     string
+	held          map[string]bool
+	seenTokens    map[string]time.Time
+	remoteActive  map[string]string
+	remoteLayout  map[string]map[string]topology.Monitor
+	restoreCursor topology.Point
+	hasRestore    bool
+	captureDone   chan struct{}
 }
 
 func New(selfID string, layout topology.Layout, plat platform.Platform, mesh Mesh, clip *clipboard.Manager, hotkey string) (*Controller, error) {
@@ -204,15 +207,18 @@ func (c *Controller) HandleLocal(ctx context.Context, e event.InputEvent) error 
 	if panicking {
 		return c.panicRelease(ctx)
 	}
-	if crossing, monitorID, edge, crossingPoint := c.findCrossing(); crossing {
-		return c.takeHandoff(ctx, monitorID, edge, crossingPoint)
-	}
 
 	c.mu.Lock()
 	mode, target, token := c.mode, c.target, c.token
 	c.mu.Unlock()
-	if mode == "sending" && target != "" {
-		return c.mesh.Send(ctx, target, event.TypeInput, event.Input{Token: token, Events: []event.InputEvent{e}})
+	if mode != "idle" {
+		if mode == "sending" && target != "" {
+			return c.mesh.Send(ctx, target, event.TypeInput, event.Input{Token: token, Events: []event.InputEvent{e}})
+		}
+		return nil
+	}
+	if crossing, monitorID, edge, crossingPoint := c.findCrossing(); crossing {
+		return c.takeHandoff(ctx, monitorID, edge, crossingPoint)
 	}
 	return nil
 }
@@ -301,13 +307,8 @@ func (c *Controller) panicHitLocked() bool {
 func (c *Controller) panicRelease(ctx context.Context) error {
 	c.mu.Lock()
 	target, token := c.target, c.token
-	c.mode, c.target, c.token, c.path = "idle", "", "", nil
-	c.held = make(map[string]bool)
 	c.mu.Unlock()
-	c.plat.ReleaseAllKeys()
-	if grabber, ok := c.plat.(platform.Grabber); ok {
-		_ = grabber.Ungrab()
-	}
+	c.releaseForToken(token)
 	if target != "" {
 		_ = c.mesh.Send(ctx, target, event.TypeRelease, event.Release{Token: token})
 	}
@@ -315,14 +316,77 @@ func (c *Controller) panicRelease(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge topology.Edge, p topology.Point) error {
+func (c *Controller) rememberCursor() {
 	c.mu.Lock()
+	hasRestore := c.hasRestore
+	c.mu.Unlock()
+	if hasRestore {
+		return
+	}
+	point, err := c.plat.CursorPosition()
+	if err != nil {
+		c.mu.Lock()
+		point = c.position
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	if !c.hasRestore {
+		c.restoreCursor, c.hasRestore = point, true
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) setGrabbed(grabbed bool) {
+	grabber, ok := c.plat.(platform.Grabber)
+	if !ok {
+		c.debug("input grab is not supported on %s", c.plat.Name())
+		return
+	}
+	var err error
+	if grabbed {
+		err = grabber.Grab()
+	} else {
+		err = grabber.Ungrab()
+	}
+	if err != nil {
+		c.debug("input grab on %s: %v", c.plat.Name(), err)
+	}
+}
+
+func (c *Controller) setCursorVisible(visible bool) {
+	visibility, ok := c.plat.(platform.CursorVisibility)
+	if !ok {
+		c.debug("cursor visibility is not supported on %s", c.plat.Name())
+		return
+	}
+	var err error
+	if visible {
+		err = visibility.ShowCursor()
+	} else {
+		err = visibility.HideCursor()
+	}
+	if err != nil {
+		c.debug("cursor visibility on %s: %v", c.plat.Name(), err)
+	}
+}
+
+func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge topology.Edge, p topology.Point) error {
+	return c.startHandoff(ctx, monitorID, edge, p, false)
+}
+
+func (c *Controller) forwardHandoff(ctx context.Context, monitorID string, edge topology.Edge, p topology.Point) error {
+	return c.startHandoff(ctx, monitorID, edge, p, true)
+}
+
+func (c *Controller) startHandoff(ctx context.Context, monitorID string, edge topology.Edge, p topology.Point, forwarded bool) error {
+	c.mu.Lock()
+	if c.mode != "idle" && !(forwarded && c.mode == "receiving") {
+		c.mu.Unlock()
+		return fmt.Errorf("handoff already in progress")
+	}
 	n, ok := c.layout.Neighbor(monitorID, edge)
 	if !ok {
 		c.mu.Unlock()
-		if grabber, ok := c.plat.(platform.Grabber); ok {
-			_ = grabber.Grab()
-		}
 		return nil
 	}
 	src, ok := c.layout.Monitor(monitorID)
@@ -334,6 +398,12 @@ func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge top
 	if len(path) == 0 || path[len(path)-1] != c.selfID {
 		path = []string{c.selfID}
 	}
+	for _, id := range path {
+		if id == n.DeviceID {
+			c.mu.Unlock()
+			return fmt.Errorf("cyclic handoff path to %s", n.DeviceID)
+		}
+	}
 	path = append(path, n.DeviceID)
 	token, err := newToken()
 	if err != nil {
@@ -343,10 +413,10 @@ func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge top
 	c.mode, c.target, c.token, c.path = "sending", n.DeviceID, token, path
 	c.mu.Unlock()
 
-	c.plat.ReleaseAllKeys()
-	if grabber, ok := c.plat.(platform.Grabber); ok {
-		_ = grabber.Ungrab()
-	}
+	c.rememberCursor()
+	_ = c.plat.ReleaseAllKeys()
+	c.setGrabbed(true)
+	c.setCursorVisible(false)
 	c.mu.Lock()
 	dst, known := c.remoteLayout[n.DeviceID][n.MonitorID]
 	c.mu.Unlock()
@@ -355,13 +425,14 @@ func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge top
 	}
 	entry, err := topology.MapCrossing(src, edge, p, dst)
 	if err != nil {
+		c.releaseForToken(token)
+		c.mesh.SetActive("")
 		return err
 	}
 	msg := event.Handoff{Token: token, From: c.selfID, To: n.DeviceID, MonitorID: n.MonitorID, X: entry.X, Y: entry.Y, Path: path}
 	if err := c.mesh.Send(ctx, n.DeviceID, event.TypeHandoff, msg); err != nil {
-		c.mu.Lock()
-		c.mode, c.target, c.token, c.path = "idle", "", "", nil
-		c.mu.Unlock()
+		c.releaseForToken(token)
+		c.mesh.SetActive("")
 		return err
 	}
 	c.mesh.SetActive(n.DeviceID)
@@ -375,33 +446,97 @@ func (c *Controller) takeHandoff(ctx context.Context, monitorID string, edge top
 }
 
 func (c *Controller) acceptHandoff(ctx context.Context, from string, h *event.Handoff) error {
-	if h == nil || h.To != c.selfID || h.Token == "" || len(h.Path) == 0 {
+	if h == nil || h.To != c.selfID || h.From != from || h.From == c.selfID || h.Token == "" {
 		return fmt.Errorf("invalid handoff")
+	}
+	entry := topology.Point{X: h.X, Y: h.Y}
+	if !validHandoffPath(h.Path, from, c.selfID) {
+		return fmt.Errorf("invalid handoff path %v from %s", h.Path, from)
 	}
 	c.mu.Lock()
 	if _, seen := c.seenTokens[h.Token]; seen {
 		c.mu.Unlock()
 		return nil
 	}
-	c.seenTokens[h.Token] = time.Now()
+	if c.mode != "idle" {
+		c.mu.Unlock()
+		return fmt.Errorf("handoff already in progress")
+	}
 	_, monitorOK := c.layout.Monitor(h.MonitorID)
-	if !monitorOK {
+	if !monitorOK || monitorIDAt(c.layout, entry, h.MonitorID) != h.MonitorID {
 		c.mu.Unlock()
 		return fmt.Errorf("handoff targets unknown monitor %q", h.MonitorID)
 	}
+	if !c.neighborAllows(from, h.MonitorID, entry) {
+		c.mu.Unlock()
+		return fmt.Errorf("no configured neighbour for handoff from %s on %s", from, h.MonitorID)
+	}
+	c.seenTokens[h.Token] = time.Now()
 	c.mode, c.target, c.token, c.path = "receiving", from, h.Token, append([]string(nil), h.Path...)
-	c.position = topology.Point{X: h.X, Y: h.Y}
-	c.monitorID = monitorIDAt(c.layout, c.position, h.MonitorID)
+	c.position = entry
+	c.monitorID = h.MonitorID
 	c.mu.Unlock()
 
-	_ = c.plat.SetCursor(c.position)
-	if grabber, ok := c.plat.(platform.Grabber); ok {
-		_ = grabber.Grab()
+	c.rememberCursor()
+	if err := c.plat.SetCursor(entry); err != nil {
+		c.debug("set cursor on %s: %v", c.plat.Name(), err)
 	}
+	c.setGrabbed(false)
+	c.setCursorVisible(true)
 	c.mesh.SetActive(c.selfID)
-	_ = c.mesh.Send(ctx, from, event.TypeRelease, event.Release{Token: h.Token})
+	if err := c.mesh.Send(ctx, from, event.TypeRelease, event.Release{Token: h.Token}); err != nil {
+		c.debug("release acknowledgement to %s: %v", from, err)
+	}
 	c.debug("accepted handoff from %s token=%s at %.1f,%.1f", from, h.Token, h.X, h.Y)
 	return nil
+}
+
+func validHandoffPath(path []string, from, to string) bool {
+	if len(path) < 2 || path[len(path)-1] != to {
+		return false
+	}
+	seen := make(map[string]bool, len(path))
+	for _, id := range path {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return path[len(path)-2] == from && seen[from]
+}
+
+func (c *Controller) neighborAllows(from, monitorID string, p topology.Point) bool {
+	m, ok := c.layout.Monitor(monitorID)
+	if !ok {
+		return false
+	}
+	for _, edge := range topology.AllEdges {
+		if !pointOnEdge(m, edge, p) {
+			continue
+		}
+		n, ok := c.layout.Neighbor(monitorID, edge)
+		if ok && n.DeviceID == from {
+			return true
+		}
+	}
+	return false
+}
+
+func pointOnEdge(m topology.Monitor, edge topology.Edge, p topology.Point) bool {
+	const tolerance = 1.0
+	minY, maxY := float64(m.Y), float64(m.Y+m.VisibleHeight())
+	minX, maxX := float64(m.X), float64(m.X+m.VisibleWidth())
+	switch edge {
+	case topology.EdgeLeft:
+		return math.Abs(p.X-minX) <= tolerance && p.Y >= minY-tolerance && p.Y <= maxY+tolerance
+	case topology.EdgeRight:
+		return math.Abs(p.X-maxX) <= tolerance && p.Y >= minY-tolerance && p.Y <= maxY+tolerance
+	case topology.EdgeTop:
+		return math.Abs(p.Y-minY) <= tolerance && p.X >= minX-tolerance && p.X <= maxX+tolerance
+	case topology.EdgeBottom:
+		return math.Abs(p.Y-maxY) <= tolerance && p.X >= minX-tolerance && p.X <= maxX+tolerance
+	}
+	return false
 }
 
 func (c *Controller) injectInput(ctx context.Context, from string, in *event.Input) error {
@@ -449,7 +584,7 @@ func (c *Controller) injectInput(ctx context.Context, from string, in *event.Inp
 		}
 	}
 	if crossed {
-		return c.takeHandoff(ctx, monitorID, edge, point)
+		return c.forwardHandoff(ctx, monitorID, edge, point)
 	}
 	return nil
 }
@@ -476,11 +611,45 @@ func (c *Controller) releaseForToken(token string) {
 		return
 	}
 	c.mode, c.target, c.token, c.path = "idle", "", "", nil
+	c.held = make(map[string]bool)
+	restore, hasRestore := c.restoreCursor, c.hasRestore
+	c.hasRestore = false
 	c.mu.Unlock()
-	c.plat.ReleaseAllKeys()
-	if grabber, ok := c.plat.(platform.Grabber); ok {
-		_ = grabber.Ungrab()
+
+	_ = c.plat.ReleaseAllKeys()
+	c.setGrabbed(false)
+	c.setCursorVisible(true)
+	if hasRestore {
+		if err := c.plat.SetCursor(restore); err != nil {
+			c.debug("restore cursor on %s: %v", c.plat.Name(), err)
+		}
 	}
+}
+
+func (c *Controller) Release() {
+	c.mu.Lock()
+	token, active := c.token, c.mode != "idle"
+	c.mu.Unlock()
+	c.releaseForToken(token)
+	if active {
+		c.mesh.SetActive("")
+	}
+}
+
+func (c *Controller) ReleaseForPeer(peerID string) {
+	if peerID == "" {
+		return
+	}
+	c.mu.Lock()
+	token := c.token
+	mode := c.mode
+	active := mode != "idle" && (mode == "receiving" || c.target == peerID)
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+	c.releaseForToken(token)
+	c.mesh.SetActive("")
 }
 
 // InvalidateLayout drops any in-flight handoff after a local geometry change.
@@ -490,14 +659,10 @@ func (c *Controller) InvalidateLayout(layout topology.Layout) error {
 	}
 	c.mu.Lock()
 	c.layout = layout
-	c.mode, c.target, c.token, c.path = "idle", "", "", nil
 	c.position, _ = c.plat.CursorPosition()
 	c.monitorID = monitorIDAt(layout, c.position, "")
 	c.mu.Unlock()
-	c.plat.ReleaseAllKeys()
-	if grabber, ok := c.plat.(platform.Grabber); ok {
-		_ = grabber.Ungrab()
-	}
+	c.releaseForToken("")
 	c.mesh.SetActive("")
 	return nil
 }

@@ -29,22 +29,14 @@ const (
 	wmMButtonUp   = 0x0208
 	wmMouseMove   = 0x0200
 	wmMouseWheel  = 0x020A
+	wmXButtonDown = 0x020B
+	wmXButtonUp   = 0x020C
+	wmMouseHWheel = 0x020E
 	wmStopCapture = 0x8001
 
-	inputMouse    = 0
 	inputKeyboard = 1
 
-	mouseEventMove     = 0x0001
-	mouseEventLDown    = 0x0002
-	mouseEventLUp      = 0x0004
-	mouseEventRDown    = 0x0008
-	mouseEventRUp      = 0x0010
-	mouseEventMDown    = 0x0020
-	mouseEventMUp      = 0x0040
-	mouseEventWheel    = 0x0800
-	mouseEventAbsolute = 0x8000
-
-	keyEventKeyUp = 0x0002
+	injectedFlag = 0x10
 
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -56,6 +48,7 @@ var (
 
 	procGetCursorPos        = user32.NewProc("GetCursorPos")
 	procSetCursorPos        = user32.NewProc("SetCursorPos")
+	procShowCursor          = user32.NewProc("ShowCursor")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
 	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
@@ -110,15 +103,6 @@ type winMSG struct {
 	Private uint32
 }
 
-type winMouseInput struct {
-	DX        int32
-	DY        int32
-	MouseData uint32
-	Flags     uint32
-	Time      uint32
-	ExtraInfo uintptr
-}
-
 type winKeybdInput struct {
 	Vk        uint16
 	Scan      uint16
@@ -161,6 +145,8 @@ type windowsPlatform struct {
 	keyHook       uintptr
 	mouseCallback uintptr
 	keyCallback   uintptr
+	grabbed       bool
+	cursorHidden  bool
 	stopOnce      sync.Once
 	closeOnce     sync.Once
 }
@@ -297,6 +283,12 @@ func (p *windowsPlatform) mouseHookProc(code int32, wParam uintptr, lParam uintp
 	p.mu.Unlock()
 	if code >= 0 && out != nil {
 		data := (*winMSLLHookStruct)(unsafe.Pointer(lParam))
+		p.mu.Lock()
+		grabbed := p.grabbed
+		p.mu.Unlock()
+		if grabbed && data.Flags&injectedFlag == 0 {
+			return 1
+		}
 		now := inputTimestamp()
 		switch wParam {
 		case wmMouseMove:
@@ -316,6 +308,13 @@ func (p *windowsPlatform) mouseHookProc(code int32, wParam uintptr, lParam uintp
 		case wmMouseWheel:
 			delta := int16(data.MouseData >> 16)
 			p.emit(out, event.InputEvent{Kind: event.Scroll, DY: float64(delta) / 120, Timestamp: now})
+		case wmMouseHWheel:
+			delta := int16(data.MouseData >> 16)
+			p.emit(out, event.InputEvent{Kind: event.Scroll, DX: float64(delta) / 120, Timestamp: now})
+		case wmXButtonDown, wmXButtonUp:
+			if button, ok := winXButtonName(data.MouseData); ok {
+				p.emit(out, event.InputEvent{Kind: event.Button, Button: button, Pressed: wParam == wmXButtonDown, Timestamp: now})
+			}
 		}
 	}
 	ret, _, _ := procCallNextHookEx.Call(hook, uintptr(code), wParam, lParam)
@@ -329,7 +328,13 @@ func (p *windowsPlatform) keyboardHookProc(code int32, wParam uintptr, lParam ui
 	p.mu.Unlock()
 	if code >= 0 && out != nil {
 		data := (*winKBDLLHookStruct)(unsafe.Pointer(lParam))
-		if key, ok := keyName(uint16(data.Vk)); ok {
+		p.mu.Lock()
+		grabbed := p.grabbed
+		p.mu.Unlock()
+		if grabbed && data.Flags&injectedFlag == 0 {
+			return 1
+		}
+		if key, ok := winKeyName(uint16(data.Vk)); ok {
 			p.emit(out, event.InputEvent{Kind: event.Key, Key: key, Pressed: wParam == wmKeyDown, Timestamp: inputTimestamp()})
 		}
 	}
@@ -345,28 +350,8 @@ func (p *windowsPlatform) emit(out chan<- event.InputEvent, e event.InputEvent) 
 }
 
 func (p *windowsPlatform) Inject(e event.InputEvent) error {
-	switch e.Kind {
-	case event.MoveRelative:
-		return sendMouseInput(winMouseInput{DX: int32(e.DX), DY: int32(e.DY), Flags: mouseEventMove})
-	case event.MoveAbsolute:
-		width, _, _ := procGetSystemMetrics.Call(0)
-		height, _, _ := procGetSystemMetrics.Call(1)
-		x := int32(e.X * 65535 / float64(width))
-		y := int32(e.Y * 65535 / float64(height))
-		return sendMouseInput(winMouseInput{DX: x, DY: y, Flags: mouseEventMove | mouseEventAbsolute})
-	case event.Button:
-		flags := map[string]uint32{"left": mouseEventLDown, "middle": mouseEventMDown, "right": mouseEventRDown}[e.Button]
-		if flags == 0 {
-			return fmt.Errorf("unknown button %q", e.Button)
-		}
-		if !e.Pressed {
-			flags <<= 1
-		}
-		return sendMouseInput(winMouseInput{Flags: flags})
-	case event.Scroll:
-		return sendMouseInput(winMouseInput{MouseData: uint32(int32(int(e.DY * 120))), Flags: mouseEventWheel})
-	case event.Key:
-		vk, ok := keyCode(e.Key)
+	if e.Kind == event.Key {
+		vk, ok := winKeyCode(e.Key)
 		if !ok {
 			return fmt.Errorf("unknown key %q", e.Key)
 		}
@@ -374,8 +359,7 @@ func (p *windowsPlatform) Inject(e event.InputEvent) error {
 		if !e.Pressed {
 			flags = keyEventKeyUp
 		}
-		err := sendKeyInput(winKeybdInput{Vk: vk, Flags: flags})
-		if err != nil {
+		if err := sendKeyInput(winKeybdInput{Vk: vk, Flags: flags}); err != nil {
 			return err
 		}
 		p.mu.Lock()
@@ -386,9 +370,23 @@ func (p *windowsPlatform) Inject(e event.InputEvent) error {
 		}
 		p.mu.Unlock()
 		return nil
-	default:
-		return fmt.Errorf("unsupported Windows input %q", e.Kind)
 	}
+	var screenW, screenH int
+	if e.Kind == event.MoveAbsolute {
+		width, _, _ := procGetSystemMetrics.Call(0)
+		height, _, _ := procGetSystemMetrics.Call(1)
+		screenW, screenH = int(width), int(height)
+	}
+	moves, err := winMouseInputsFor(e, screenW, screenH)
+	if err != nil {
+		return err
+	}
+	for _, move := range moves {
+		if err := sendMouseInput(move); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sendMouseInput(mouse winMouseInput) error {
@@ -420,7 +418,7 @@ func (p *windowsPlatform) ReleaseAllKeys() error {
 	p.held = make(map[string]bool)
 	p.mu.Unlock()
 	for _, key := range keys {
-		if vk, ok := keyCode(key); ok {
+		if vk, ok := winKeyCode(key); ok {
 			_ = sendKeyInput(winKeybdInput{Vk: vk, Flags: keyEventKeyUp})
 		}
 	}
@@ -449,21 +447,55 @@ func (p *windowsPlatform) Grab() error {
 	if ret == 0 {
 		return err
 	}
+	p.mu.Lock()
+	p.grabbed = true
+	p.mu.Unlock()
 	return nil
 }
 
 func (p *windowsPlatform) Ungrab() error {
 	ret, _, err := procClipCursor.Call(0)
+	p.mu.Lock()
+	p.grabbed = false
+	p.mu.Unlock()
 	if ret == 0 {
 		return err
 	}
 	return nil
 }
 
+func (p *windowsPlatform) HideCursor() error {
+	p.mu.Lock()
+	hidden := p.cursorHidden
+	p.cursorHidden = true
+	p.mu.Unlock()
+	if hidden {
+		return nil
+	}
+	procShowCursor.Call(0)
+	return nil
+}
+
+func (p *windowsPlatform) ShowCursor() error {
+	p.mu.Lock()
+	hidden := p.cursorHidden
+	p.cursorHidden = false
+	p.mu.Unlock()
+	if !hidden {
+		return nil
+	}
+	procShowCursor.Call(1)
+	return nil
+}
+
 func (p *windowsPlatform) Clipboard() Clipboard { return &windowsClipboard{} }
 
 func (p *windowsPlatform) Close() error {
-	p.closeOnce.Do(func() { _ = p.StopCapture() })
+	p.closeOnce.Do(func() {
+		_ = p.Ungrab()
+		_ = p.ShowCursor()
+		_ = p.StopCapture()
+	})
 	return nil
 }
 
@@ -528,35 +560,3 @@ func (c *windowsClipboard) Write(value string) error {
 }
 
 func inputTimestamp() int64 { return time.Now().UnixMilli() }
-
-func keyCode(name string) (uint16, bool) {
-	codes := map[string]uint16{
-		"a": 0x41, "b": 0x42, "c": 0x43, "d": 0x44, "e": 0x45, "f": 0x46, "g": 0x47,
-		"h": 0x48, "i": 0x49, "j": 0x4A, "k": 0x4B, "l": 0x4C, "m": 0x4D, "n": 0x4E,
-		"o": 0x4F, "p": 0x50, "q": 0x51, "r": 0x52, "s": 0x53, "t": 0x54, "u": 0x55,
-		"v": 0x56, "w": 0x57, "x": 0x58, "y": 0x59, "z": 0x5A,
-		"0": 0x30, "1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34, "5": 0x35, "6": 0x36,
-		"7": 0x37, "8": 0x38, "9": 0x39,
-		"space": 0x20, "enter": 0x0D, "escape": 0x1B, "shift": 0x10, "ctrl": 0x11,
-		"alt": 0x12, "super": 0x5B, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-	}
-	code, ok := codes[name]
-	return code, ok
-}
-
-func keyName(code uint16) (string, bool) {
-	names := map[uint16]string{
-		0x20: "space", 0x0D: "enter", 0x1B: "escape", 0x10: "shift", 0x11: "ctrl",
-		0x12: "alt", 0x5B: "super", 0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down",
-	}
-	if name, ok := names[code]; ok {
-		return name, true
-	}
-	if code >= 0x41 && code <= 0x5A {
-		return string(rune(code - 'A' + 'a')), true
-	}
-	if code >= 0x30 && code <= 0x39 {
-		return string(rune(code)), true
-	}
-	return "", false
-}

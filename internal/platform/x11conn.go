@@ -427,7 +427,7 @@ func (c *x11Conn) queryPointer() (float64, float64, uint16, error) {
 	binary.LittleEndian.PutUint32(body, c.root)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	reply, err := c.call(ctx, 23, 0, body)
+	reply, err := c.call(ctx, 38, 0, body)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -480,6 +480,75 @@ func (c *x11Conn) fakeKey(keycode uint8, pressed bool) error {
 	}
 	body[1] = keycode
 	return c.sendChecked(op, 2, body)
+}
+
+func (c *x11Conn) grabPointer() error {
+	body := make([]byte, 20)
+	binary.LittleEndian.PutUint32(body[0:4], c.root)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reply, err := c.call(ctx, 26, 0, body)
+	if err != nil {
+		return err
+	}
+	if len(reply) > 1 && reply[1] != 0 {
+		return fmt.Errorf("grab pointer status %d", reply[1])
+	}
+	return nil
+}
+
+func (c *x11Conn) ungrabPointer() error {
+	return c.sendChecked(27, 0, make([]byte, 4))
+}
+
+func (c *x11Conn) grabKeyboard() error {
+	body := make([]byte, 12)
+	binary.LittleEndian.PutUint32(body[0:4], c.root)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reply, err := c.call(ctx, 31, 0, body)
+	if err != nil {
+		return err
+	}
+	if len(reply) > 1 && reply[1] != 0 {
+		return fmt.Errorf("grab keyboard status %d", reply[1])
+	}
+	return nil
+}
+
+func (c *x11Conn) ungrabKeyboard() error {
+	return c.sendChecked(32, 0, make([]byte, 4))
+}
+
+func (c *x11Conn) xfixesCursor() (byte, bool, error) {
+	op, _, err := c.queryExtension("XFixes")
+	if err != nil || op == 0 {
+		return 0, false, err
+	}
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint16(body[0:2], 4)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reply, err := c.call(ctx, op, 0, body)
+	if err != nil {
+		return op, false, err
+	}
+	if len(reply) < 12 {
+		return op, false, fmt.Errorf("short XFixes QueryVersion reply")
+	}
+	return op, binary.LittleEndian.Uint32(reply[8:12]) >= 4, nil
+}
+
+func (c *x11Conn) hideCursor(op byte) error {
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, c.root)
+	return c.sendChecked(op, 29, body)
+}
+
+func (c *x11Conn) showCursor(op byte) error {
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, c.root)
+	return c.sendChecked(op, 30, body)
 }
 
 func (c *x11Conn) Close() error {

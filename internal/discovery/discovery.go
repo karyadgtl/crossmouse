@@ -5,9 +5,11 @@ package discovery
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,19 +18,25 @@ import (
 const (
 	ServiceName = "_crossmouse._tcp.local."
 	mdnsGroup   = "224.0.0.251"
+	mdnsGroup6  = "ff02::fb"
 	mdnsPort    = 5353
 	recordTTL   = 120 * time.Second
 	queryEvery  = 5 * time.Second
 	sweepEvery  = time.Second
 	staleAfter  = 8 * time.Second
+	emitRetries = 4
+	emitBackoff = 10 * time.Millisecond
 )
 
 const (
-	typeA   uint16 = 1
-	typePTR uint16 = 12
-	typeTXT uint16 = 16
-	typeSRV uint16 = 33
+	typeA    uint16 = 1
+	typeAAAA uint16 = 28
+	typePTR  uint16 = 12
+	typeTXT  uint16 = 16
+	typeSRV  uint16 = 33
 )
+
+var ErrClosed = errors.New("discovery is closed")
 
 // Service describes what this device advertises.
 type Service struct {
@@ -71,7 +79,11 @@ type MDNS struct {
 	service   Service
 	iface     *net.Interface
 	conn      *net.UDPConn
+	conn6     *net.UDPConn
 	peers     chan Peer
+	diag      chan string
+	sender    func([]byte)
+	nowFn     func() time.Time
 	mu        sync.Mutex
 	cache     map[string]cacheEntry
 	closed    bool
@@ -100,6 +112,8 @@ func NewWithInterface(service Service, iface *net.Interface) (*MDNS, error) {
 		service: service,
 		iface:   iface,
 		peers:   make(chan Peer, 64),
+		diag:    make(chan string, 32),
+		nowFn:   time.Now,
 		cache:   make(map[string]cacheEntry),
 		stop:    make(chan struct{}),
 	}, nil
@@ -107,11 +121,85 @@ func NewWithInterface(service Service, iface *net.Interface) (*MDNS, error) {
 
 func (m *MDNS) Peers() <-chan Peer { return m.peers }
 
+func (m *MDNS) Diagnostics() <-chan string { return m.diag }
+
+func (m *MDNS) now() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nowLocked()
+}
+
+func (m *MDNS) nowLocked() time.Time {
+	if m.nowFn == nil {
+		return time.Now()
+	}
+	return m.nowFn()
+}
+
+func (m *MDNS) diagnose(format string, args ...any) {
+	select {
+	case m.diag <- fmt.Sprintf(format, args...):
+	default:
+	}
+}
+
+func ParseHostPort(hostport string) (string, int, error) {
+	host, portText, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid host:port %q: %w", hostport, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("invalid port %q in %q", portText, hostport)
+	}
+	zone := ""
+	if i := strings.LastIndex(host, "%"); i >= 0 {
+		zone = host[i+1:]
+		host = host[:i]
+		if zone == "" {
+			return "", 0, fmt.Errorf("empty IPv6 zone in %q", hostport)
+		}
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", 0, fmt.Errorf("invalid IP %q in %q", host, hostport)
+	}
+	if zone != "" {
+		if ip.To4() != nil {
+			return "", 0, fmt.Errorf("zone is not valid for IPv4 in %q", hostport)
+		}
+		host += "%" + zone
+	}
+	return host, port, nil
+}
+
+func DialAddress(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func (m *MDNS) ManualConnect(hostport string) (Peer, error) {
+	host, port, err := ParseHostPort(hostport)
+	if err != nil {
+		return Peer{}, err
+	}
+	peer := Peer{DeviceID: "manual:" + host, Addr: host, Port: port}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Peer{}, ErrClosed
+	}
+	m.cache[strings.ToLower(peer.DeviceID)] = cacheEntry{peer: peer, expires: m.nowLocked().Add(recordTTL)}
+	m.mu.Unlock()
+	m.emit(peer)
+	return peer, nil
+}
+
 func (m *MDNS) Snapshot() []Peer {
+	now := m.now()
 	m.mu.Lock()
 	peers := make([]Peer, 0, len(m.cache))
 	for _, entry := range m.cache {
-		if !entry.peer.Lost {
+		if !entry.peer.Lost && now.Before(entry.expires) {
 			peers = append(peers, entry.peer)
 		}
 	}
@@ -126,30 +214,89 @@ func (m *MDNS) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen mDNS: %w", err)
 	}
+	zone := ""
+	if m.iface != nil {
+		zone = m.iface.Name
+	}
+	addr6 := &net.UDPAddr{IP: net.ParseIP(mdnsGroup6), Port: mdnsPort, Zone: zone}
+	// IPv6 mDNS needs a multicast-capable interface and a zone for ff02::fb;
+	// when that is unavailable discovery continues over IPv4 and reports it.
+	conn6, err6 := net.ListenMulticastUDP("udp6", m.iface, addr6)
+	if err6 != nil {
+		m.diagnose("IPv6 mDNS unavailable on %q, continuing with IPv4: %v", zone, err6)
+	}
 	m.mu.Lock()
 	m.conn = conn
+	m.conn6 = conn6
 	m.mu.Unlock()
 
 	go m.readLoop(conn)
-	go m.queryLoop(ctx, conn)
+	if conn6 != nil {
+		go m.readLoop(conn6)
+	}
+	go m.queryLoop(ctx, conn, conn6)
 	go m.sweepLoop()
+	m.announce()
 	return nil
 }
 
 func (m *MDNS) Close() error {
 	var err error
 	m.closeOnce.Do(func() {
+		m.sayGoodbye()
 		close(m.stop)
 		m.mu.Lock()
-		conn := m.conn
+		conn, conn6 := m.conn, m.conn6
 		m.closed = true
+		m.conn, m.conn6 = nil, nil
 		m.mu.Unlock()
 		if conn != nil {
 			err = conn.Close()
 		}
+		if conn6 != nil {
+			if closeErr := conn6.Close(); err == nil {
+				err = closeErr
+			}
+		}
 	})
 	return err
 }
+
+func (m *MDNS) broadcast(packet []byte) {
+	m.mu.Lock()
+	sender, conn, conn6, iface := m.sender, m.conn, m.conn6, m.iface
+	m.mu.Unlock()
+	if sender != nil {
+		sender(packet)
+		return
+	}
+	if conn != nil {
+		if _, err := conn.WriteToUDP(packet, &net.UDPAddr{IP: net.ParseIP(mdnsGroup), Port: mdnsPort}); err != nil {
+			m.diagnose("mDNS IPv4 broadcast: %v", err)
+		}
+	}
+	if conn6 != nil {
+		zone := ""
+		if iface != nil {
+			zone = iface.Name
+		}
+		if _, err := conn6.WriteToUDP(packet, &net.UDPAddr{IP: net.ParseIP(mdnsGroup6), Port: mdnsPort, Zone: zone}); err != nil {
+			m.diagnose("mDNS IPv6 broadcast: %v", err)
+		}
+	}
+}
+
+func (m *MDNS) announcementPacket() []byte {
+	return m.buildResponseWithTTL(uint32(recordTTL / time.Second))
+}
+
+func (m *MDNS) goodbyePacket() []byte {
+	return m.buildResponseWithTTL(0)
+}
+
+func (m *MDNS) announce() { m.broadcast(m.announcementPacket()) }
+
+func (m *MDNS) sayGoodbye() { m.broadcast(m.goodbyePacket()) }
 
 func (m *MDNS) instanceName() string {
 	return m.service.DeviceID + "." + ServiceName
@@ -159,11 +306,19 @@ func (m *MDNS) hostName() string {
 	return "cm-" + strings.ReplaceAll(m.service.DeviceID, "cm-", "") + ".local."
 }
 
-func (m *MDNS) queryLoop(ctx context.Context, conn *net.UDPConn) {
+func (m *MDNS) queryLoop(ctx context.Context, conn, conn6 *net.UDPConn) {
 	send := func() {
 		packet := BuildPTRQuery(ServiceName)
-		addr := &net.UDPAddr{IP: net.ParseIP(mdnsGroup), Port: mdnsPort}
-		_, _ = conn.WriteToUDP(packet, addr)
+		if conn != nil {
+			_, _ = conn.WriteToUDP(packet, &net.UDPAddr{IP: net.ParseIP(mdnsGroup), Port: mdnsPort})
+		}
+		if conn6 != nil {
+			zone := ""
+			if m.iface != nil {
+				zone = m.iface.Name
+			}
+			_, _ = conn6.WriteToUDP(packet, &net.UDPAddr{IP: net.ParseIP(mdnsGroup6), Port: mdnsPort, Zone: zone})
+		}
 	}
 	send()
 	ticker := time.NewTicker(queryEvery)
@@ -188,32 +343,62 @@ func (m *MDNS) sweepLoop() {
 		case <-m.stop:
 			return
 		case <-ticker.C:
-			now := time.Now()
-			m.mu.Lock()
-			var lost []Peer
-			for key, entry := range m.cache {
-				if now.After(entry.expires) {
-					delete(m.cache, key)
-					if !entry.peer.Lost {
-						entry.peer.Lost = true
-						lost = append(lost, entry.peer)
-					}
-				}
-			}
-			m.mu.Unlock()
-			for _, p := range lost {
-				m.emit(p)
+			m.sweep(m.now())
+		}
+	}
+}
+
+func (m *MDNS) sweep(now time.Time) {
+	m.mu.Lock()
+	var lost []Peer
+	for key, entry := range m.cache {
+		if !now.Before(entry.expires) {
+			delete(m.cache, key)
+			if !entry.peer.Lost {
+				entry.peer.Lost = true
+				lost = append(lost, entry.peer)
 			}
 		}
+	}
+	m.mu.Unlock()
+	for _, p := range lost {
+		m.emit(p)
 	}
 }
 
 func (m *MDNS) emit(p Peer) {
 	select {
 	case m.peers <- p:
+		return
 	case <-m.stop:
+		return
 	default:
 	}
+	m.diagnose("peers channel full; retrying %s", p.DeviceID)
+	go m.emitWithRetry(p)
+}
+
+func (m *MDNS) emitWithRetry(p Peer) {
+	delay := emitBackoff
+	for attempt := 1; attempt <= emitRetries; attempt++ {
+		timer := time.NewTimer(delay)
+		select {
+		case <-m.stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		select {
+		case m.peers <- p:
+			m.diagnose("delivered %s after %d retries", p.DeviceID, attempt)
+			return
+		case <-m.stop:
+			return
+		default:
+		}
+		delay *= 2
+	}
+	m.diagnose("dropped %s after %d retries", p.DeviceID, emitRetries)
 }
 
 func (m *MDNS) readLoop(conn *net.UDPConn) {
@@ -229,12 +414,19 @@ func (m *MDNS) readLoop(conn *net.UDPConn) {
 			}
 		}
 		packet := append([]byte(nil), buf[:n]...)
-		m.handlePacket(packet, from)
+		m.handlePacketFrom(packet, from, conn)
 	}
 }
 
 // handlePacket answers queries for our service and records discovered peers.
 func (m *MDNS) handlePacket(packet []byte, from *net.UDPAddr) {
+	m.mu.Lock()
+	conn := m.conn
+	m.mu.Unlock()
+	m.handlePacketFrom(packet, from, conn)
+}
+
+func (m *MDNS) handlePacketFrom(packet []byte, from *net.UDPAddr, conn *net.UDPConn) {
 	msg, err := ParseMessage(packet)
 	if err != nil {
 		return
@@ -242,11 +434,10 @@ func (m *MDNS) handlePacket(packet []byte, from *net.UDPAddr) {
 	for _, q := range msg.Questions {
 		if strings.EqualFold(q.Name, ServiceName) && q.Type == typePTR {
 			response := m.buildResponse()
-			m.mu.Lock()
-			conn := m.conn
-			m.mu.Unlock()
-			if conn != nil {
-				_, _ = conn.WriteToUDP(response, &net.UDPAddr{IP: from.IP, Port: from.Port})
+			if conn != nil && from != nil {
+				if _, err := conn.WriteToUDP(response, &net.UDPAddr{IP: from.IP, Port: from.Port, Zone: from.Zone}); err != nil {
+					m.diagnose("mDNS reply: %v", err)
+				}
 			}
 		}
 	}
@@ -258,15 +449,62 @@ func (m *MDNS) handlePacket(packet []byte, from *net.UDPAddr) {
 	}
 }
 
+func addressWithZone(ip net.IP, from *net.UDPAddr) string {
+	if ip == nil {
+		return ""
+	}
+	addr := ip.String()
+	if ip.IsLinkLocalUnicast() && from != nil && from.Zone != "" {
+		addr += "%" + from.Zone
+	}
+	return addr
+}
+
+func normalizeIPString(value string, from *net.UDPAddr) string {
+	host, _, err := net.SplitHostPort(value)
+	if err == nil {
+		value = host
+	}
+	zone := ""
+	if i := strings.LastIndex(value, "%"); i >= 0 {
+		zone = value[i+1:]
+		value = value[:i]
+	}
+	ip := net.ParseIP(value)
+	if ip == nil {
+		return value
+	}
+	if zone == "" && ip.IsLinkLocalUnicast() && from != nil {
+		zone = from.Zone
+	}
+	if zone != "" {
+		return ip.String() + "%" + zone
+	}
+	return ip.String()
+}
+
 func (m *MDNS) applyRecord(rec Record, from *net.UDPAddr) {
 	m.mu.Lock()
 	key := strings.ToLower(rec.Name)
 	entry := m.cache[key]
+	if rec.TTL <= 0 {
+		delete(m.cache, key)
+		peer := entry.peer
+		if peer.DeviceID == "" {
+			peer.DeviceID = strings.TrimSuffix(rec.Name, "."+ServiceName)
+		}
+		m.mu.Unlock()
+		if peer.DeviceID != "" {
+			peer.Lost = true
+			m.emit(peer)
+		}
+		return
+	}
 	peer := entry.peer
 	if peer.DeviceID == "" {
 		peer.DeviceID = strings.TrimSuffix(rec.Name, "."+ServiceName)
 		if from != nil {
-			peer.Addr = from.IP.String()
+			peer.Addr = addressWithZone(from.IP, from)
 		}
 	}
 	switch rec.Type {
@@ -297,19 +535,28 @@ func (m *MDNS) applyRecord(rec Record, from *net.UDPAddr) {
 					peer.LayoutVersion = version
 				}
 			case "ip":
-				peer.Addr = v
+				peer.Addr = normalizeIPString(v, from)
 			}
 		}
 	case typeA:
 		if rec.IP != nil {
 			peer.Addr = rec.IP.String()
 		}
+	case typeAAAA:
+		if rec.IP != nil {
+			peer.Addr = addressWithZone(rec.IP, from)
+		}
 	}
 	if peer.DeviceID == "" || peer.DeviceID == m.service.DeviceID || peer.Port == 0 || peer.Addr == "" {
+		m.mu.Unlock()
 		return
 	}
 	changed := entry.peer != (Peer{}) && entry.peer != peer
-	m.cache[key] = cacheEntry{peer: peer, expires: time.Now().Add(rec.TTL)}
+	ttl := rec.TTL
+	if ttl > staleAfter {
+		ttl = staleAfter
+	}
+	m.cache[key] = cacheEntry{peer: peer, expires: m.nowLocked().Add(ttl)}
 	expired := entry.peer.Lost
 	m.mu.Unlock()
 
@@ -319,13 +566,16 @@ func (m *MDNS) applyRecord(rec Record, from *net.UDPAddr) {
 }
 
 func (m *MDNS) buildResponse() []byte {
+	return m.buildResponseWithTTL(uint32(recordTTL / time.Second))
+}
+
+func (m *MDNS) buildResponseWithTTL(ttl uint32) []byte {
 	instance := m.instanceName()
 	host := m.hostName()
-	ttl := uint32(recordTTL / time.Second)
 	var buf []byte
 	buf = appendRecord(buf, instance, typePTR, ttl, appendName(ServiceName))
 	buf = appendRecord(buf, instance, typeSRV, ttl, appendSRV(0, 0, uint16(m.service.Port), host))
-	ips := localIPv4()
+	ips := localIPs()
 	txt := []string{
 		"id=" + m.service.DeviceID,
 		fmt.Sprintf("port=%d", m.service.Port),
@@ -336,7 +586,11 @@ func (m *MDNS) buildResponse() []byte {
 	}
 	buf = appendRecord(buf, instance, typeTXT, ttl, appendTXT(txt))
 	for _, ip := range ips {
-		buf = appendRecord(buf, host, typeA, ttl, ip.To4())
+		if v4 := ip.To4(); v4 != nil {
+			buf = appendRecord(buf, host, typeA, ttl, v4)
+			continue
+		}
+		buf = appendRecord(buf, host, typeAAAA, ttl, ip.To16())
 	}
 	return append(header(0, 0x8400, 0, uint16(countRecords(buf)), 0, 0), buf...)
 }
@@ -437,6 +691,10 @@ func readRecord(data []byte, offset int) (Record, int, error) {
 	case typeA:
 		if n >= 4 {
 			rec.IP = net.IPv4(rdata[0], rdata[1], rdata[2], rdata[3])
+		}
+	case typeAAAA:
+		if n >= net.IPv6len {
+			rec.IP = append(net.IP(nil), rdata[:net.IPv6len]...)
 		}
 	}
 	return rec, start + n, nil
@@ -555,7 +813,7 @@ func countRecords(answers []byte) uint16 {
 	return count
 }
 
-func localIPv4() []net.IP {
+func localIPs() []net.IP {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -570,11 +828,29 @@ func localIPv4() []net.IP {
 			continue
 		}
 		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP.To4() != nil {
-				ips = append(ips, ipnet.IP.To4())
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4 := ipnet.IP.To4(); v4 != nil {
+				ips = append(ips, v4)
+				continue
+			}
+			if ipnet.IP.IsGlobalUnicast() || ipnet.IP.IsLinkLocalUnicast() {
+				ips = append(ips, append(net.IP(nil), ipnet.IP.To16()...))
 			}
 		}
 	}
 	sort.Slice(ips, func(i, j int) bool { return ips[i].String() < ips[j].String() })
+	return ips
+}
+
+func localIPv4() []net.IP {
+	var ips []net.IP
+	for _, ip := range localIPs() {
+		if v4 := ip.To4(); v4 != nil {
+			ips = append(ips, v4)
+		}
+	}
 	return ips
 }

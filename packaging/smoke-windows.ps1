@@ -25,6 +25,9 @@ try {
     & $exe --config $config --print-layout | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "crossmouse --print-layout failed" }
 
+    & (Join-Path $root "packaging/smoke-autostart.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "autostart smoke failed" }
+
     Write-Host "WINDOWS_SMOKE_OK"
 }
 finally {

@@ -13,9 +13,10 @@ import (
 const maxMemoryLines = 256
 
 type Logger struct {
-	mu    sync.Mutex
-	file  *os.File
-	lines []string
+	mu      sync.Mutex
+	file    *os.File
+	lines   []string
+	flushed int
 }
 
 func New(path string) (*Logger, error) {
@@ -41,11 +42,53 @@ func (l *Logger) Printf(format string, args ...any) {
 	defer l.mu.Unlock()
 	l.lines = append(l.lines, line)
 	if len(l.lines) > maxMemoryLines {
-		l.lines = append([]string(nil), l.lines[len(l.lines)-maxMemoryLines:]...)
+		dropped := len(l.lines) - maxMemoryLines
+		l.lines = append([]string(nil), l.lines[dropped:]...)
+		l.flushed -= dropped
+		if l.flushed < 0 {
+			l.flushed = 0
+		}
 	}
 	if l.file != nil {
-		_, _ = l.file.WriteString(line)
+		if _, err := l.file.WriteString(line); err == nil {
+			l.flushed = len(l.lines)
+		}
 	}
+}
+
+func (l *Logger) SetFile(path string) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if path == "" {
+		if l.file == nil {
+			return nil
+		}
+		err := l.file.Close()
+		l.file = nil
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	for _, line := range l.lines[l.flushed:] {
+		if _, err := f.WriteString(line); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if l.file != nil {
+		_ = l.file.Close()
+	}
+	l.file = f
+	l.flushed = len(l.lines)
+	return nil
 }
 
 func (l *Logger) Lines(limit int) []string {

@@ -30,9 +30,10 @@ type Manager struct {
 	clip    platform.Clipboard
 	mesh    Sender
 
-	mu      sync.Mutex
-	current event.Clipboard
-	entries map[string]entry
+	mu         sync.Mutex
+	current    event.Clipboard
+	hasCurrent bool
+	entries    map[string]entry
 }
 
 func New(selfID string, enabled bool, clip platform.Clipboard, mesh Sender) *Manager {
@@ -58,12 +59,16 @@ func (m *Manager) Current() event.Clipboard {
 func (m *Manager) SetLocal(text string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.hasCurrent && m.current.Text == text {
+		return
+	}
 	seq := uint64(0)
 	if m.current.Origin == m.selfID {
 		seq = m.current.Seq
 	}
 	m.current = event.Clipboard{Text: text, Origin: m.selfID, Path: []string{m.selfID}, Seq: seq + 1}
 	m.entries[m.selfID] = entry{text: text, seq: m.current.Seq, path: append([]string(nil), m.current.Path...)}
+	m.hasCurrent = true
 }
 
 // Handle accepts a clipboard message from the previous hop. If this device
@@ -72,35 +77,39 @@ func (m *Manager) Handle(msg *event.Clipboard) error {
 	if msg == nil || len(msg.Path) == 0 {
 		return fmt.Errorf("clipboard message has no path")
 	}
-	if prev, ok := m.entries[msg.Origin]; ok && msg.Seq < prev.seq {
-		return nil
-	}
+	stored := copyMessage(*msg)
 	index := -1
-	for i, id := range msg.Path {
+	for i, id := range stored.Path {
 		if id == m.selfID {
 			index = i
 		}
 	}
 	if index < 0 {
-		return fmt.Errorf("clipboard path %v does not include %s", msg.Path, m.selfID)
+		return fmt.Errorf("clipboard path %v does not include %s", stored.Path, m.selfID)
 	}
-	stored := copyMessage(*msg)
-	m.mu.Lock()
-	m.current = stored
-	m.entries[msg.Origin] = entry{text: msg.Text, seq: msg.Seq, path: append([]string(nil), msg.Path...)}
-	m.mu.Unlock()
 
-	if !m.enabled {
+	m.mu.Lock()
+	if prev, ok := m.entries[stored.Origin]; ok && stored.Seq < prev.seq {
+		m.mu.Unlock()
 		return nil
 	}
-	if index == len(msg.Path)-1 {
-		if msg.Origin == m.selfID {
+	sameText := m.hasCurrent && stored.Text == m.current.Text
+	m.current = stored
+	m.entries[stored.Origin] = entry{text: stored.Text, seq: stored.Seq, path: append([]string(nil), stored.Path...)}
+	m.hasCurrent = true
+	m.mu.Unlock()
+
+	if !m.enabled || sameText {
+		return nil
+	}
+	if index == len(stored.Path)-1 {
+		if stored.Origin == m.selfID {
 			return nil
 		}
-		return m.clip.Write(msg.Text)
+		return m.clip.Write(stored.Text)
 	}
-	next := msg.Path[index+1]
-	return m.mesh.Send(context.Background(), next, event.TypeClipboard, copyMessage(*msg))
+	next := stored.Path[index+1]
+	return m.mesh.Send(context.Background(), next, event.TypeClipboard, copyMessage(stored))
 }
 
 // Propagate sends the current text to the next device in path. It is called
@@ -150,7 +159,7 @@ func (m *Manager) Watch(ctx context.Context, interval time.Duration) {
 				continue
 			}
 			m.mu.Lock()
-			changed := m.current.Origin == "" || text != m.current.Text
+			changed := !m.hasCurrent || text != m.current.Text
 			m.mu.Unlock()
 			if changed {
 				m.SetLocal(text)

@@ -5,9 +5,21 @@ package platform
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
+)
+
+const (
+	MaxSelectionBytes = 64 << 10
+	atomATOM          = 4
+	atomNONE          = 0
+)
+
+var (
+	ErrSelectionTooLarge    = errors.New("clipboard text exceeds X11 selection limit")
+	ErrSelectionUnsupported = errors.New("unsupported X11 selection transfer")
 )
 
 type x11Clipboard struct {
@@ -17,6 +29,7 @@ type x11Clipboard struct {
 	utf8       uint32
 	stringAtom uint32
 	targets    uint32
+	incr       uint32
 	mu         sync.Mutex
 	text       string
 	pending    chan string
@@ -48,12 +61,17 @@ func newX11Clipboard(display string) (*x11Clipboard, error) {
 		_ = conn.Close()
 		return nil, err
 	}
+	incr, err := conn.internAtom("INCR")
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	window, err := conn.createInputWindow()
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	c := &x11Clipboard{conn: conn, window: window, clipboard: clipboard, utf8: utf8, stringAtom: stringAtom, targets: targets}
+	c := &x11Clipboard{conn: conn, window: window, clipboard: clipboard, utf8: utf8, stringAtom: stringAtom, targets: targets, incr: incr}
 	go c.eventLoop()
 	return c, nil
 }
@@ -103,21 +121,32 @@ func (c *x11Clipboard) handleSelectionRequest(event []byte) {
 	selection := binary.LittleEndian.Uint32(event[16:20])
 	target := binary.LittleEndian.Uint32(event[20:24])
 	property := binary.LittleEndian.Uint32(event[24:28])
-	if selection != c.clipboard || property == 0 {
+	if selection != c.clipboard {
 		return
+	}
+	if property == 0 {
+		property = target
 	}
 	c.mu.Lock()
 	text := c.text
 	c.mu.Unlock()
+	timestamp := binary.LittleEndian.Uint32(event[4:8])
 	if target == c.targets {
-		return
-	}
-	if target != c.utf8 && target != c.stringAtom {
-		property = 0
+		c.changeProperty(requestor, property, atomATOM, 32, atomBytes(c.utf8, c.stringAtom, c.targets))
+	} else if (target != c.utf8 && target != c.stringAtom) || len(text) > MaxSelectionBytes {
+		property = atomNONE
 	} else {
-		c.changeProperty(requestor, property, target, []byte(text))
+		c.changeProperty(requestor, property, target, 8, []byte(text))
 	}
-	c.sendSelectionNotify(requestor, selection, target, property, binary.LittleEndian.Uint32(event[4:8]))
+	c.sendSelectionNotify(requestor, selection, target, property, timestamp)
+}
+
+func atomBytes(atoms ...uint32) []byte {
+	data := make([]byte, 0, len(atoms)*4)
+	for _, atom := range atoms {
+		data = binary.LittleEndian.AppendUint32(data, atom)
+	}
+	return data
 }
 
 func (c *x11Clipboard) Read() (string, error) {
@@ -147,6 +176,9 @@ func (c *x11Clipboard) Read() (string, error) {
 }
 
 func (c *x11Clipboard) Write(text string) error {
+	if err := checkSelectionSize(len(text)); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	c.text = text
 	c.mu.Unlock()
@@ -162,7 +194,7 @@ func (c *x11Clipboard) getProperty(property, target uint32) (string, error) {
 	binary.LittleEndian.PutUint32(body[4:8], property)
 	binary.LittleEndian.PutUint32(body[8:12], target)
 	binary.LittleEndian.PutUint32(body[12:16], 0)
-	binary.LittleEndian.PutUint32(body[16:20], 0x1fffffff)
+	binary.LittleEndian.PutUint32(body[16:20], MaxSelectionBytes/4)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	reply, err := c.conn.call(ctx, 20, 0, body)
@@ -173,20 +205,41 @@ func (c *x11Clipboard) getProperty(property, target uint32) (string, error) {
 		return "", fmt.Errorf("short GetProperty reply")
 	}
 	format := reply[1]
+	propertyType := binary.LittleEndian.Uint32(reply[8:12])
 	length := int(binary.LittleEndian.Uint32(reply[16:20]))
-	if format != 8 || length < 0 || 32+length > len(reply) {
-		return "", nil
+	if length < 0 || 32+length > len(reply) {
+		return "", fmt.Errorf("short GetProperty value")
 	}
-	return string(reply[32 : 32+length]), nil
+	return selectionText(format, propertyType, reply[32:32+length], c.incr)
 }
 
-func (c *x11Clipboard) changeProperty(window, property, target uint32, data []byte) {
+func selectionText(format byte, propertyType uint32, data []byte, incr uint32) (string, error) {
+	if format == 32 && propertyType == incr {
+		return "", ErrSelectionUnsupported
+	}
+	if err := checkSelectionSize(len(data)); err != nil {
+		return "", err
+	}
+	if format != 8 {
+		return "", fmt.Errorf("unsupported X11 property format %d", format)
+	}
+	return string(data), nil
+}
+
+func checkSelectionSize(length int) error {
+	if length > MaxSelectionBytes {
+		return fmt.Errorf("%w: %d bytes", ErrSelectionTooLarge, length)
+	}
+	return nil
+}
+
+func (c *x11Clipboard) changeProperty(window, property, target uint32, format byte, data []byte) {
 	body := make([]byte, 20)
 	binary.LittleEndian.PutUint32(body[0:4], window)
 	binary.LittleEndian.PutUint32(body[4:8], property)
 	binary.LittleEndian.PutUint32(body[8:12], target)
-	body[12] = 8
-	binary.LittleEndian.PutUint32(body[16:20], uint32(len(data)))
+	body[12] = format
+	binary.LittleEndian.PutUint32(body[16:20], uint32(len(data)/(int(format)/8)))
 	body = append(body, data...)
 	_ = c.conn.sendChecked(18, 0, body)
 }

@@ -416,6 +416,13 @@ func (p *waylandPlatform) forwardEvents(ctx context.Context) {
 			return
 		case e := <-p.receiver.events:
 			p.mu.Lock()
+			switch e.Kind {
+			case event.MoveAbsolute:
+				p.cursor = topology.Point{X: e.X, Y: e.Y}
+			case event.MoveRelative:
+				p.cursor.X += e.DX
+				p.cursor.Y += e.DY
+			}
 			out, active, running := p.out, p.active, p.running
 			p.mu.Unlock()
 			if running && active && out != nil {
@@ -441,6 +448,17 @@ func (p *waylandPlatform) StopCapture() error {
 }
 
 func (p *waylandPlatform) Inject(e event.InputEvent) error {
+	if e.Kind == event.MoveAbsolute {
+		p.mu.Lock()
+		from := p.cursor
+		p.cursor = topology.Point{X: e.X, Y: e.Y}
+		p.mu.Unlock()
+		// The RemoteDesktop portal usually exposes only a relative pointer.
+		// Walk the cursor to the handoff point when no absolute device exists.
+		if !p.sender.hasAbsolutePointer() {
+			e = event.InputEvent{Kind: event.MoveRelative, DX: e.X - from.X, DY: e.Y - from.Y, Timestamp: e.Timestamp}
+		}
+	}
 	err := p.sender.Inject(e)
 	if err != nil {
 		return err

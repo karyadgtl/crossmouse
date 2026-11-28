@@ -24,6 +24,11 @@ type Grabber interface {
 	Ungrab() error
 }
 
+type CursorVisibility interface {
+	HideCursor() error
+	ShowCursor() error
+}
+
 // Platform is implemented by the X11, Wayland and Windows backends and by
 // the in-memory fake used by integration tests.
 type Platform interface {
@@ -71,14 +76,22 @@ func signature(e event.InputEvent) uint64 {
 		h ^= v
 		h *= 1099511628211
 	}
-	mix(uint64(e.Kind[0]))
+	if len(e.Kind) > 0 {
+		mix(uint64(e.Kind[0]))
+	}
 	mix(uint64(len(e.Kind)))
 	mix(uint64(int64(e.X * 1000)))
 	mix(uint64(int64(e.Y * 1000)))
 	mix(uint64(int64(e.DX * 1000)))
 	mix(uint64(int64(e.DY * 1000)))
 	mix(uint64(len(e.Key)))
+	for i := 0; i < len(e.Key); i++ {
+		mix(uint64(e.Key[i]))
+	}
 	mix(uint64(len(e.Button)))
+	for i := 0; i < len(e.Button); i++ {
+		mix(uint64(e.Button[i]))
+	}
 	if e.Pressed {
 		mix(1)
 	}
@@ -128,6 +141,20 @@ func (f *Filtered) Grab() error {
 func (f *Filtered) Ungrab() error {
 	if g, ok := f.Platform.(Grabber); ok {
 		return g.Ungrab()
+	}
+	return nil
+}
+
+func (f *Filtered) HideCursor() error {
+	if v, ok := f.Platform.(CursorVisibility); ok {
+		return v.HideCursor()
+	}
+	return nil
+}
+
+func (f *Filtered) ShowCursor() error {
+	if v, ok := f.Platform.(CursorVisibility); ok {
+		return v.ShowCursor()
 	}
 	return nil
 }

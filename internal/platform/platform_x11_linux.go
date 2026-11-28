@@ -23,6 +23,8 @@ type x11Platform struct {
 	keys          map[uint8]string
 	mu            sync.Mutex
 	captureCancel context.CancelFunc
+	grabbed       bool
+	cursorHidden  bool
 	close         sync.Once
 }
 
@@ -128,8 +130,8 @@ func (p *x11Platform) Inject(e event.InputEvent) error {
 		}
 		return p.conn.fakeMotion(int(x+e.DX), int(y+e.DY))
 	case event.Button:
-		button := map[string]uint8{"left": 1, "middle": 2, "right": 3, "up": 4, "down": 5}[e.Button]
-		if button == 0 {
+		button, ok := x11ButtonCode(e.Button)
+		if !ok {
 			return fmt.Errorf("unknown button %q", e.Button)
 		}
 		return p.conn.fakeButton(button, e.Pressed)
@@ -140,8 +142,15 @@ func (p *x11Platform) Inject(e event.InputEvent) error {
 		}
 		return p.conn.fakeKey(keycode, e.Pressed)
 	case event.Scroll:
-		button := uint8(4)
-		if e.DY < 0 || e.DX < 0 {
+		var button uint8
+		switch {
+		case e.DX > 0:
+			button = 7
+		case e.DX < 0:
+			button = 6
+		case e.DY > 0:
+			button = 4
+		default:
 			button = 5
 		}
 		_ = p.conn.fakeButton(button, true)
@@ -158,8 +167,87 @@ func (p *x11Platform) ReleaseAllKeys() error {
 	return nil
 }
 
-func (p *x11Platform) Grab() error   { return nil }
-func (p *x11Platform) Ungrab() error { return nil }
+func (p *x11Platform) Grab() error {
+	p.mu.Lock()
+	grabbed := p.grabbed
+	p.mu.Unlock()
+	if grabbed {
+		return nil
+	}
+	if err := p.conn.grabPointer(); err != nil {
+		return err
+	}
+	if err := p.conn.grabKeyboard(); err != nil {
+		_ = p.conn.ungrabPointer()
+		return err
+	}
+	p.mu.Lock()
+	p.grabbed = true
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *x11Platform) Ungrab() error {
+	p.mu.Lock()
+	grabbed := p.grabbed
+	p.grabbed = false
+	p.mu.Unlock()
+	if !grabbed {
+		return nil
+	}
+	keyErr := p.conn.ungrabKeyboard()
+	pointerErr := p.conn.ungrabPointer()
+	if keyErr != nil {
+		return keyErr
+	}
+	return pointerErr
+}
+
+func (p *x11Platform) HideCursor() error {
+	p.mu.Lock()
+	hidden := p.cursorHidden
+	p.mu.Unlock()
+	if hidden {
+		return nil
+	}
+	op, supported, err := p.conn.xfixesCursor()
+	if err != nil {
+		return err
+	}
+	if !supported {
+		return fmt.Errorf("cursor hiding requires XFixes 4")
+	}
+	if err := p.conn.hideCursor(op); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.cursorHidden = true
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *x11Platform) ShowCursor() error {
+	p.mu.Lock()
+	hidden := p.cursorHidden
+	p.mu.Unlock()
+	if !hidden {
+		return nil
+	}
+	op, supported, err := p.conn.xfixesCursor()
+	if err != nil {
+		return err
+	}
+	if !supported {
+		return fmt.Errorf("cursor hiding requires XFixes 4")
+	}
+	if err := p.conn.showCursor(op); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.cursorHidden = false
+	p.mu.Unlock()
+	return nil
+}
 
 func (p *x11Platform) Clipboard() Clipboard { return p.clip }
 
@@ -257,7 +345,7 @@ func (p *x11Platform) recordLoop(ctx context.Context, dataConn *x11Conn, out cha
 				payload = payload[:length]
 			}
 			for i := 0; i+32 <= len(payload); i += 32 {
-				e, ok := parseX11InputEvent(payload[i:i+32], p.keys, p.keycodes())
+				e, ok := parseX11InputEvent(payload[i:i+32], p.keys)
 				if !ok {
 					continue
 				}
@@ -294,37 +382,6 @@ func (p *x11Platform) pollPointer(ctx context.Context, out chan<- event.InputEve
 	}
 }
 
-func parseX11InputEvent(data []byte, keys map[uint8]string, allCodes []uint8) (event.InputEvent, bool) {
-	detail := data[1]
-	rootX := int16(binary.LittleEndian.Uint16(data[20:22]))
-	rootY := int16(binary.LittleEndian.Uint16(data[22:24]))
-	pressed := data[0] == 2 || data[0] == 4
-	switch data[0] {
-	case 2, 3:
-		name := keys[detail]
-		if name == "" {
-			name = fmt.Sprintf("key-%d", detail)
-		}
-		return event.InputEvent{Kind: event.Key, Key: name, Pressed: pressed, Timestamp: time.Now().UnixMilli()}, true
-	case 4, 5:
-		button := "unknown"
-		switch detail {
-		case 1:
-			button = "left"
-		case 2:
-			button = "middle"
-		case 3:
-			button = "right"
-		}
-		return event.InputEvent{Kind: event.Button, Button: button, Pressed: pressed, X: float64(rootX), Y: float64(rootY), Timestamp: time.Now().UnixMilli()}, true
-	case 6:
-		return event.InputEvent{Kind: event.MoveAbsolute, X: float64(rootX), Y: float64(rootY), Timestamp: time.Now().UnixMilli()}, true
-	default:
-		_ = allCodes
-		return event.InputEvent{}, false
-	}
-}
-
 func (p *x11Platform) loadKeymap() {
 	count := int(p.conn.maxKeycode) - int(p.conn.minKeycode) + 1
 	if count <= 0 {
@@ -344,7 +401,7 @@ func (p *x11Platform) loadKeymap() {
 	data := reply[32:]
 	for i := 0; i < count && (i+1)*perKey*4 <= len(data); i++ {
 		sym := binary.LittleEndian.Uint32(data[i*perKey*4 : i*perKey*4+4])
-		p.keys[uint8(int(p.conn.minKeycode)+i)] = keyName(sym)
+		p.keys[uint8(int(p.conn.minKeycode)+i)] = x11KeyName(sym)
 	}
 }
 
@@ -365,34 +422,11 @@ func (p *x11Platform) keycode(name string) (uint8, bool) {
 	return 0, false
 }
 
-func keyName(sym uint32) string {
-	switch {
-	case sym >= 'a' && sym <= 'z', sym >= 'A' && sym <= 'Z', sym >= '0' && sym <= '9':
-		return strings.ToLower(string(rune(sym)))
-	case sym == 0x20:
-		return "space"
-	case sym == 0xff0d:
-		return "enter"
-	case sym == 0xff1b:
-		return "escape"
-	case sym == 0xffe1 || sym == 0xffe2:
-		return "shift"
-	case sym == 0xffe3 || sym == 0xffe4:
-		return "ctrl"
-	case sym == 0xffe9 || sym == 0xffea:
-		return "alt"
-	case sym == 0xffeb || sym == 0xffec:
-		return "super"
-	case sym >= 0xff51 && sym <= 0xff54:
-		return map[uint32]string{0xff51: "left", 0xff52: "up", 0xff53: "right", 0xff54: "down"}[sym]
-	default:
-		return fmt.Sprintf("key-%x", sym)
-	}
-}
-
 func (p *x11Platform) Close() error {
 	var err error
 	p.close.Do(func() {
+		_ = p.Ungrab()
+		_ = p.ShowCursor()
 		if p.clip != nil {
 			_ = p.clip.Close()
 		}
