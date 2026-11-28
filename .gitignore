@@ -1,9 +1,9 @@
-.deps/
-__pycache__/
-*.pyc
 config.json
 debug.log
 dist/
 /build/
 .deb-build/
+/crossmouse
+*.exe
+*.deb
 .superpowers/

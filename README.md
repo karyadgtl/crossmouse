@@ -1,97 +1,86 @@
 # CrossMouse
 
-Stripped-down Mouse Without Borders: one mouse and keyboard shared between two machines (Linux X11 and Windows) over a LAN. Peers pair by IP address plus a shared secret; control hands off when the cursor crosses the configured screen edge. Plain-text clipboard sync is included.
+CrossMouse shares one mouse and keyboard across an arbitrary number of Linux and Windows machines on a LAN. It is a headless Go CLI: no GUI, no tray icon, no Python runtime and no third-party Go modules.
 
-## Status
+Devices form a full TCP mesh with mDNS/DNS-SD discovery. Control moves when the cursor crosses an explicitly configured monitor edge; a handoff carries a token and an ordered path so input and plain-text clipboard travel through the same chain of machines.
 
-Working prototype. The Linux side is exercised against a live X server; the Windows side is written but could not be exercised in this environment. Cross-machine handoff needs a real two-machine LAN to validate end to end.
+## Requirements
 
-## Setup
+- Go 1.23 or newer to build.
+- Linux: X11, or a Wayland compositor providing the RemoteDesktop, InputCapture and EIS portals. Portal clipboard needs InputCapture v2.
+- Windows: low-level hooks for capture and `SendInput` for injection. Injection into elevated windows may be blocked by UIPI.
+
+No root privileges, `uinput`, or custom kernel modules are needed.
+
+## Build and test
 
 ```bash
-python3 -m pip install --target .deps -r requirements.txt
+go test ./...
+go build -o crossmouse ./cmd/crossmouse
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o crossmouse.exe ./cmd/crossmouse
 ```
 
-`cryptography` and `PySide6` are required at runtime; `python-xlib` is required on Linux. `.deps` is gitignored. The `run.sh` wrapper puts `.deps` on `PYTHONPATH`.
+Or use the Makefile:
+
+```bash
+make test
+make build
+make build-linux
+make build-windows
+```
 
 ## Configure
 
-The app creates `~/.config/crossmouse/config.json` on first run with a random secret. Edit that file on both machines (or use the UI's configuration form). For development, copy `config.example.json` to `config.json` and pass `--config config.json`.
+Create a config on each device. On a machine with a writable config directory:
 
-- `secret` — must match on both peers.
-- `peer_ip` — the other machine's LAN IP on one machine; omit it on the other to become the listener.
-- `port` — must match on both peers (default `52800`).
-- `edge` — the side of *this* machine's screen that faces the peer: `left`, `right`, `top`, or `bottom`. Set the two machines to opposite edges.
-- `clipboard` — enable plain-text clipboard sync.
-- `primary` — set `true` on the machine that has the physical mouse plugged in. Only that peer can initiate a handoff; the other peer must set `false` and only receives input. Defaults to `true`.
-- `debug` — write a live `debug.log` with pointer state, coordinates, and handoff diagnostics. Off by default.
+```bash
+./crossmouse --init
+```
 
-Example: machine A has `peer_ip` set, `edge: "right"`, and `primary: true`; machine B omits `peer_ip` and uses `edge: "left"`, `primary: false`.
+That writes the platform's user config directory and generates a device ID and a random shared secret. Copy the **same secret** to every device; keep the generated **device IDs different**. See `config.example.json` for the full schema.
+
+Key fields:
+
+- `device_id`: generated locally; must be unique on the mesh.
+- `secret`: shared by all devices, at least 16 characters.
+- `listen_port`: TCP/mDNS port, default `52800`.
+- `layout_version`: bump on every monitor geometry or neighbour change.
+- `monitors`: logical rectangles reported by the OS, with IDs used by neighbours.
+- `neighbors`: per monitor ID and edge (`left`, `right`, `top`, `bottom`) → `{device_id, monitor_id}`.
+- `clipboard`: enable plain-text clipboard along the current handoff path.
+- `debug`: write `debug.log` beside the config file.
+- `panic_hotkey`: keys that immediately end a handoff; default `ctrl+alt+shift+q`.
+- `portal_token`: optional restore token for a persisted portal session.
+
+CrossMouse adopts live monitor geometry into an empty config and saves it. If geometry changes later, update `monitors`, `neighbors` and `layout_version` on every affected device.
 
 ## Run
 
 ```bash
-./run.sh --config config.json
+./crossmouse --config /path/to/config.json
+./crossmouse --check          # validate config and live screen layout
+./crossmouse --print-layout   # print the monitor graph as JSON
+./crossmouse --debug          # also write debug.log
+./crossmouse --version
 ```
 
-By default a native desktop window opens. The status page shows link state, a large Connect/Disconnect switch, Listener/Controller pills (locked while connected), a listener address strip, connected-only details, and a Hand off button. **Settings** opens a sheet with Configuration and Event log tabs; the shared secret has View/Hide and Copy controls. Closing the window hides it to the system tray when a tray is available, otherwise it stops the app. Use `--no-ui` for headless operation.
-
-The connector retries every two seconds; the listener accepts a single authenticated session at a time.
-
-## Debug logging
-
-Turn on **Settings → Configuration → Debug logging** to append timestamped lines to `debug.log`. The switch takes effect immediately and persists across restarts; it does not reconnect. Each line is flushed as it is written, so `tail -f debug.log` shows activity live. The shared secret is never logged.
-
-Locations: the Windows install directory (`%LOCALAPPDATA%\Programs\CrossMouse\debug.log`), `/var/log/crossmouse/debug.log` for the Linux package, the app directory when running from source or `dist/`, or the current directory if the preferred location is not writable.
-
-## Installable packages
-
-**Linux (.deb)** — built entirely on Linux:
-
-```bash
-python3 -m pip install --target .deps -r requirements.txt
-./packaging/build-deb.sh          # -> dist/crossmouse_0.1.0_amd64.deb
-sudo dpkg -i dist/crossmouse_0.1.0_amd64.deb
-```
-
-The package installs the launcher `/usr/bin/crossmouse` and a desktop entry that opens the native window. On first launch it creates a user-owned config at `~/.config/crossmouse/config.json`. `/etc/crossmouse/config.json` is only a system-wide example; pass `--config /etc/crossmouse/config.json` to use it explicitly.
-
-**Windows (.exe)** — PyInstaller cannot cross-compile, so this must be built on Windows (or by the included GitHub Actions workflow):
-
-```powershell
-powershell -File packaging/build-windows.ps1   # -> dist/CrossMouse.exe
-```
-
-The workflow at `.github/workflows/build.yml` builds both packages on `workflow_dispatch` and uploads them as artifacts.
+`Ctrl+C` or `SIGTERM` stops cleanly and releases held keys.
 
 ## How handoff works
 
-Each peer captures local input. When the cursor reaches the configured edge, that peer sends a handoff, grabs the pointer, hides the local cursor, and forwards input to the other machine, which injects it. Moving the injected cursor back to the shared edge returns control locally and shows the cursor again. Held keys are released on every handoff.
+Each device captures local input. When the cursor leaves a monitor through an edge that has a neighbour, the sender releases held keys, opens a handoff token and forwards input to the neighbour. The receiver maps the crossing fraction onto its target monitor, grabs input where the platform allows it, and injects events. Moving back across another configured edge continues the handoff along the path; a panic hotkey or a peer release ends it.
 
-The link is TCP with AES-GCM. The session key comes from PBKDF2-HMAC-SHA256 over the shared secret with a salt sent by the listener; a handshake probe rejects a wrong secret before any input is exchanged.
+Transport is CrossMouse v2: binary frames with a magic header, HKDF-SHA256 key derivation from the shared secret and a per-connection salt, AES-256-GCM authentication, sequence numbers and a typed JSON payload. It is not compatible with the old Python v1 protocol.
+
+## Packages
+
+- `make build-linux` builds `dist/crossmouse_<version>_amd64.deb` with `dpkg-deb`.
+- `make build-windows` builds `dist/crossmouse.exe` on Windows.
+- `.github/workflows/build.yml` runs Go tests and builds both packages.
 
 ## Limitations
 
-- Linux X11 only; Wayland is out of scope.
-- No true pointer grab on the Windows path; the local cursor is warped to screen center while forwarding.
-- Windows UIPI blocks injection into elevated windows unless the process is signed with `uiAccess`.
-- Clipboard is plain text only, last write wins. No image/file transfer.
-- Two peers only; no discovery.
-
-## Makefile
-
-```bash
-make build            # .deb on Linux, CrossMouse.exe on Windows
-make install          # build then install
-make run              # run from source
-make test             # test suite
-make clean            # remove build artifacts
-```
-
-OS-specific targets: `build-linux`, `install-linux`, `build-windows`, `install-windows`. On Windows use GNU make from MSYS2, Chocolatey, or Git Bash. `install-windows` copies the exe to `%LOCALAPPDATA%\Programs\CrossMouse` and adds a Start Menu shortcut; `install-linux` installs the `.deb` via `sudo` (override with `SUDO=`).
-
-## Tests
-
-```bash
-QT_QPA_PLATFORM=offscreen PYTHONPATH=.deps:. python3 -m unittest discover -s tests -v
-```
+- No macOS backend; unsupported platforms return a clear error.
+- Wayland depends entirely on portal support; compositors without the portals are unsupported.
+- Clipboard is plain text only and follows the current handoff path, never the whole mesh.
+- Input capture is not verified here without live X11/Wayland/Windows sessions; the automated suite covers protocol, routing and a three-device fake-platform mesh.

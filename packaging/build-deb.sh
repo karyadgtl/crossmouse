@@ -2,26 +2,24 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-2.0.0}"
 OUT="$ROOT/dist"
 PKG="$ROOT/.deb-build/crossmouse"
+GO="${GO:-go}"
 
-if [ ! -d "$ROOT/.deps/PySide6" ]; then
-  python3 -m pip install --target "$ROOT/.deps" "PySide6>=6.6"
-fi
+command -v "$GO" >/dev/null || { echo "go is required" >&2; exit 1; }
+command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required" >&2; exit 1; }
 
 rm -rf "$ROOT/.deb-build" "$OUT"
-mkdir -p "$PKG/DEBIAN" "$PKG/usr/lib/crossmouse" "$PKG/usr/bin" \
+mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/doc/crossmouse" \
          "$PKG/usr/share/applications" "$PKG/etc/crossmouse" "$OUT"
 
-cp -r "$ROOT/crossmouse" "$PKG/usr/lib/crossmouse/"
-cp -r "$ROOT/.deps" "$PKG/usr/lib/crossmouse/.deps"
-rm -rf "$PKG/usr/lib/crossmouse/__pycache__"
-find "$PKG/usr/lib/crossmouse" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-mkdir -p "$PKG/usr/share/doc/crossmouse"
+CGO_ENABLED=0 "$GO" build -trimpath -ldflags="-s -w" -o "$PKG/usr/bin/crossmouse" "$ROOT/cmd/crossmouse"
+chmod 755 "$PKG/usr/bin/crossmouse"
 cp "$ROOT/README.md" "$PKG/usr/share/doc/crossmouse/"
 cp "$ROOT/packaging/THIRD_PARTY_LICENSES.md" "$PKG/usr/share/doc/crossmouse/LICENSE"
 cp "$ROOT/config.example.json" "$PKG/etc/crossmouse/config.json"
+chmod 644 "$PKG/etc/crossmouse/config.json"
 
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: crossmouse
@@ -29,29 +27,13 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: amd64
-Depends: python3 (>= 3.10), python3-cryptography, libegl1, libgl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-xinerama0, libdbus-1-3, libfontconfig1
+Depends: libc6 (>= 2.17)
 Maintainer: CrossMouse <crossmouse@local>
-Description: Share one mouse and keyboard between two machines over LAN
- CrossMouse lets one mouse and keyboard drive a Linux and a Windows
- machine over a local network, paired by IP address and a shared secret.
- It supports bidirectional edge handoff and plain-text clipboard sync.
+Description: Share one mouse and keyboard across machines over LAN
+ CrossMouse is a headless Go CLI that shares one mouse and keyboard
+ between Linux and Windows machines using an encrypted peer-to-peer mesh,
+ explicit monitor-edge handoff and plain-text clipboard sync.
 EOF
-
-cat > "$PKG/DEBIAN/postinst" <<'EOF'
-#!/bin/sh
-set -e
-chmod 644 /etc/crossmouse/config.json
-mkdir -p /var/log/crossmouse
-chmod 1777 /var/log/crossmouse
-EOF
-chmod 755 "$PKG/DEBIAN/postinst"
-
-cat > "$PKG/usr/bin/crossmouse" <<'EOF'
-#!/bin/sh
-export PYTHONPATH=/usr/lib/crossmouse/.deps:/usr/lib/crossmouse
-exec python3 -m crossmouse.main "$@"
-EOF
-chmod 755 "$PKG/usr/bin/crossmouse"
 
 cat > "$PKG/usr/share/applications/crossmouse.desktop" <<'EOF'
 [Desktop Entry]
@@ -59,7 +41,7 @@ Type=Application
 Name=CrossMouse
 Comment=Share one mouse and keyboard over LAN
 Exec=/usr/bin/crossmouse
-Terminal=false
+Terminal=true
 Categories=Utility;Network;
 EOF
 

@@ -1,13 +1,7 @@
 # Third-party licence notices
 
-CrossMouse uses PySide6, which is distributed under the LGPLv3/GPLv3 licences
-with Qt-specific exceptions. The PySide6 and Qt licence terms remain in force
-for the bundled libraries.
+CrossMouse has no third-party Go module dependencies. It builds against the Go standard library only.
 
-PySide6 and Qt are © The Qt Company Ltd and contributors. CrossMouse does not
-relicense them. The installed application dynamically links against these
-libraries; recipients may obtain the corresponding source under the terms of
-the applicable LGPLv3/GPLv3 licence from the Qt Project.
+The Linux Wayland backend speaks the public D-Bus portal and EIS wire protocols; it does not bundle libei or any portal implementation. The X11 and Windows backends call operating-system APIs directly.
 
-Other bundled runtime packages carry their own licence files in the bundled
-`.deps` directory.
+Protocol documents consulted during development are published by the XDG Desktop Portal and libei projects under their respective open licences; none of their source code is vendored here.

@@ -1,10 +1,29 @@
 {
-  "secret": "change-me-to-a-long-random-phrase",
-  "peer_ip": "192.168.1.42",
-  "port": 52800,
-  "edge": "right",
+  "device_id": "cm-replace-with-unique-id",
+  "secret": "replace-with-the-shared-secret-at-least-16-chars",
+  "listen_port": 52800,
+  "layout_version": 1,
+  "monitors": [
+    {
+      "id": "display-1",
+      "x": 0,
+      "y": 0,
+      "width": 1920,
+      "height": 1080,
+      "scale": 1,
+      "rotation": 0
+    }
+  ],
+  "neighbors": {
+    "display-1": {
+      "right": {
+        "device_id": "cm-the-other-device",
+        "monitor_id": "display-1"
+      }
+    }
+  },
   "clipboard": true,
-  "primary": true,
   "debug": false,
-  "auto_start": false
+  "panic_hotkey": "ctrl+alt+shift+q",
+  "portal_token": ""
 }
